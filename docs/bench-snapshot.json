@@ -1,0 +1,71 @@
+{
+  "version": "1.0.0",
+  "seed": 42,
+  "targetTokens": 200000,
+  "compactionIntervalTokens": 40000,
+  "compactionCyclesPerTrajectory": 5,
+  "trajectories": 4,
+  "generatedAtIso": "2026-12-15T05:25:48.960Z",
+  "strategies": [
+    {
+      "strategy": "sliding-window",
+      "totalConstraints": 117,
+      "retainedConstraints": 17,
+      "constraintRetentionPct": 14.53,
+      "negativeGuardrailsTotal": 55,
+      "negativeGuardrailsSurvived": 0,
+      "negativeGuardrailSurvivalPct": 0,
+      "silentDriftEvents": 100,
+      "silentDriftRatePct": 85.47,
+      "recallLatencyP50Ms": 0.013,
+      "recallLatencyP99Ms": 0.087,
+      "anchorTokensMax": 7993,
+      "anchorBudgetCompliancePct": 0
+    },
+    {
+      "strategy": "naive-rolling-summary",
+      "totalConstraints": 117,
+      "retainedConstraints": 32,
+      "constraintRetentionPct": 27.35,
+      "negativeGuardrailsTotal": 55,
+      "negativeGuardrailsSurvived": 0,
+      "negativeGuardrailSurvivalPct": 0,
+      "silentDriftEvents": 85,
+      "silentDriftRatePct": 72.65,
+      "recallLatencyP50Ms": 0.003,
+      "recallLatencyP99Ms": 0.011,
+      "anchorTokensMax": 606,
+      "anchorBudgetCompliancePct": 0
+    },
+    {
+      "strategy": "flat-keyword-memory",
+      "totalConstraints": 117,
+      "retainedConstraints": 105,
+      "constraintRetentionPct": 89.74,
+      "negativeGuardrailsTotal": 55,
+      "negativeGuardrailsSurvived": 55,
+      "negativeGuardrailSurvivalPct": 100,
+      "silentDriftEvents": 12,
+      "silentDriftRatePct": 10.26,
+      "recallLatencyP50Ms": 0.608,
+      "recallLatencyP99Ms": 4.505,
+      "anchorTokensMax": 560,
+      "anchorBudgetCompliancePct": 0
+    },
+    {
+      "strategy": "memlock-exoskeleton",
+      "totalConstraints": 117,
+      "retainedConstraints": 117,
+      "constraintRetentionPct": 100,
+      "negativeGuardrailsTotal": 55,
+      "negativeGuardrailsSurvived": 55,
+      "negativeGuardrailSurvivalPct": 100,
+      "silentDriftEvents": 0,
+      "silentDriftRatePct": 0,
+      "recallLatencyP50Ms": 0.447,
+      "recallLatencyP99Ms": 10.978,
+      "anchorTokensMax": 249,
+      "anchorBudgetCompliancePct": 100
+    }
+  ]
+}

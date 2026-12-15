@@ -1,0 +1,129 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 520" role="img" aria-labelledby="bench-title bench-desc">
+  <title id="bench-title">memlock 200k Context Compaction Benchmark Comparison</title>
+  <desc id="bench-desc">Live measured benchmark comparing Sliding Window, Naive Rolling Summary, Flat Keyword Memory, and memlock Exoskeleton across 117 constraint probes and 55 negative guardrails over 200,000-token trajectories.</desc>
+  <style>
+    .bg { fill: #f8fafc; }
+    .panel { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1.5; }
+    .grid { stroke: #e2e8f0; stroke-width: 1; }
+    .title { fill: #0f172a; font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 21px; font-weight: 800; }
+    .subtitle { fill: #475569; font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 13px; }
+    .label { fill: #0f172a; font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 13.5px; font-weight: 700; }
+    .sublabel { fill: #64748b; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; }
+    .axis-label { fill: #64748b; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; }
+    .track { fill: #f1f5f9; }
+    .bar-ret-weak { fill: #94a3b8; }
+    .bar-ret-mid { fill: #3b82f6; }
+    .bar-ret-win { fill: #059669; }
+    .bar-neg-weak { fill: #cbd5e1; }
+    .bar-neg-mid { fill: #60a5fa; }
+    .bar-neg-win { fill: #10b981; }
+    .val { fill: #0f172a; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; font-weight: 700; }
+    .val-win { fill: #047857; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; font-weight: 800; }
+    .pill-ok { fill: #d1fae5; }
+    .pill-ok-text { fill: #047857; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; font-weight: 700; }
+    .pill-warn { fill: #fef3c7; }
+    .pill-warn-text { fill: #b45309; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; font-weight: 700; }
+
+    @media (prefers-color-scheme: dark) {
+      .bg { fill: #0b1120; }
+      .panel { fill: #111827; stroke: #334155; }
+      .grid { stroke: #1e293b; }
+      .title { fill: #f8fafc; }
+      .subtitle { fill: #94a3b8; }
+      .label { fill: #f1f5f9; }
+      .sublabel { fill: #94a3b8; }
+      .axis-label { fill: #94a3b8; }
+      .track { fill: #1e293b; }
+      .bar-ret-weak { fill: #475569; }
+      .bar-ret-mid { fill: #3b82f6; }
+      .bar-ret-win { fill: #10b981; }
+      .bar-neg-weak { fill: #334155; }
+      .bar-neg-mid { fill: #60a5fa; }
+      .bar-neg-win { fill: #34d399; }
+      .val { fill: #e2e8f0; }
+      .val-win { fill: #6ee7b7; }
+      .pill-ok { fill: #064e3b; }
+      .pill-ok-text { fill: #6ee7b7; }
+      .pill-warn { fill: #451a03; }
+      .pill-warn-text { fill: #fcd34d; }
+    }
+  </style>
+
+  <rect class="bg" x="0" y="0" width="1120" height="520" rx="14" />
+
+  <text class="title" x="36" y="42">200k-Token Compaction Benchmark (5 Cycles @ 40k Tokens/Cycle · Seed 42)</text>
+  <text class="subtitle" x="36" y="65">4 Domains · 117 Constraint Probes (55 Negative Guardrails) · `node dist/src/cli/index.js bench --seed 42`</text>
+
+  <!-- Legend -->
+  <rect class="bar-ret-win" x="36" y="84" width="14" height="14" rx="3" />
+  <text class="sublabel" x="56" y="95">Constraint Retention (%)</text>
+  <rect class="bar-neg-win" x="236" y="84" width="14" height="14" rx="3" />
+  <text class="sublabel" x="256" y="95">Negative Guardrail Survival (%)</text>
+  <rect class="pill-ok" x="818" y="79" width="266" height="24" rx="12" />
+  <text class="pill-ok-text" x="951" y="95" text-anchor="middle">MEASURED LIVE · SEED 42 · 117 PROBES</text>
+
+  <!-- Main Chart Panel -->
+  <rect class="panel" x="36" y="114" width="1048" height="354" rx="12" />
+
+  <!-- Vertical Gridlines for 0..100% mapped onto x=290..850 (width=560px) -->
+  <line class="grid" x1="290" y1="138" x2="290" y2="432" />
+  <line class="grid" x1="430" y1="138" x2="430" y2="432" />
+  <line class="grid" x1="570" y1="138" x2="570" y2="432" />
+  <line class="grid" x1="710" y1="138" x2="710" y2="432" />
+  <line class="grid" x1="850" y1="138" x2="850" y2="432" />
+
+  <text class="axis-label" x="290" y="452" text-anchor="middle">0%</text>
+  <text class="axis-label" x="430" y="452" text-anchor="middle">25%</text>
+  <text class="axis-label" x="570" y="452" text-anchor="middle">50%</text>
+  <text class="axis-label" x="710" y="452" text-anchor="middle">75%</text>
+  <text class="axis-label" x="850" y="452" text-anchor="middle">100%</text>
+
+  <!-- Row 1: Sliding Window (14.53% / 0.00% / 85.47% drift) -->
+  <text class="label" x="56" y="168">Sliding Window</text>
+  <text class="sublabel" x="56" y="186">Tail-only token buffer</text>
+  <rect class="track" x="290" y="148" width="560" height="18" rx="4" />
+  <rect class="bar-ret-weak" x="290" y="148" width="81.4" height="18" rx="4" />
+  <text class="val" x="380" y="162">14.53% (17/117)</text>
+  <rect class="track" x="290" y="172" width="560" height="18" rx="4" />
+  <text class="val" x="298" y="186">0.00% (0/55)</text>
+  <rect class="pill-warn" x="912" y="156" width="152" height="26" rx="13" />
+  <text class="pill-warn-text" x="988" y="173" text-anchor="middle">Drift: 85.47%</text>
+
+  <!-- Row 2: Naive Rolling Summary (27.35% / 0.00% / 72.65% drift) -->
+  <text class="label" x="56" y="242">Naive Rolling Summary</text>
+  <text class="sublabel" x="56" y="260">Lossy prose compaction</text>
+  <rect class="track" x="290" y="222" width="560" height="18" rx="4" />
+  <rect class="bar-ret-weak" x="290" y="222" width="153.2" height="18" rx="4" />
+  <text class="val" x="452" y="236">27.35% (32/117)</text>
+  <rect class="track" x="290" y="246" width="560" height="18" rx="4" />
+  <text class="val" x="298" y="260">0.00% (0/55)</text>
+  <rect class="pill-warn" x="912" y="230" width="152" height="26" rx="13" />
+  <text class="pill-warn-text" x="988" y="247" text-anchor="middle">Drift: 72.65%</text>
+
+  <!-- Row 3: Flat Keyword Memory (89.74% / 100.00% / 10.26% drift) -->
+  <text class="label" x="56" y="316">Flat Keyword Memory</text>
+  <text class="sublabel" x="56" y="334">No DAG / max 560 tok</text>
+  <rect class="track" x="290" y="296" width="560" height="18" rx="4" />
+  <rect class="bar-ret-mid" x="290" y="296" width="502.5" height="18" rx="4" />
+  <text class="val" x="800" y="310">89.74%</text>
+  <rect class="track" x="290" y="320" width="560" height="18" rx="4" />
+  <rect class="bar-neg-mid" x="290" y="320" width="560.0" height="18" rx="4" />
+  <text class="val" x="858" y="334">100%</text>
+  <rect class="pill-warn" x="912" y="304" width="152" height="26" rx="13" />
+  <text class="pill-warn-text" x="988" y="321" text-anchor="middle">Drift: 10.26%</text>
+
+  <!-- Row 4: memlock Exoskeleton (100.00% / 100.00% / 0.00% drift) -->
+  <text class="label" x="56" y="390">memlock Exoskeleton</text>
+  <text class="sublabel" x="56" y="408">WAL FTS5 + DAG + &lt;=280 Anchor</text>
+  <rect class="track" x="290" y="370" width="560" height="18" rx="4" />
+  <rect class="bar-ret-win" x="290" y="370" width="560.0" height="18" rx="4" />
+  <text class="val-win" x="858" y="384">100%</text>
+  <rect class="track" x="290" y="394" width="560" height="18" rx="4" />
+  <rect class="bar-neg-win" x="290" y="394" width="560.0" height="18" rx="4" />
+  <text class="val-win" x="858" y="408">100%</text>
+  <rect class="pill-ok" x="912" y="378" width="152" height="26" rx="13" />
+  <text class="pill-ok-text" x="988" y="395" text-anchor="middle">Drift: 0% · 0.45ms</text>
+
+  <!-- Footer -->
+  <text class="sublabel" x="36" y="496">Deterministic: 100% retention (117/117), 0% drift, max 249/280 tokens (100% compliance) · Host-dependent recall p50: 0.447ms</text>
+</svg>

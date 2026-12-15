@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>memlock — Cross-Agent Lossless Anti-Amnesia Exoskeleton</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="brand">
+        <span>memlock</span>
+        <span class="brand-tag">v1.0.0 · ZERO DEPS</span>
+      </div>
+      <div class="nav-actions">
+        <button id="theme-toggle" class="btn" type="button">Theme: Auto</button>
+        <a class="btn" href="https://github.com/EmbrainTech/memlock" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <div class="pill-row">
+        <span class="pill">Node 24 Built-in SQLite FTS5</span>
+        <span class="pill">SHA-256 Causal DAG</span>
+        <span class="pill">Tail Anchor &lt;= 280 Tokens</span>
+        <span class="pill">Stdio MCP · Zero HTTP Ports</span>
+        <span class="pill">5 Coding CLIs</span>
+      </div>
+      <h1>Stop losing hard constraints every time your agent runs <code>/compact</code>.</h1>
+      <p>
+        <strong>memlock</strong> is a 100% clean-room TypeScript anti-amnesia exoskeleton and unified local brain.
+        Connect Claude Code, Codex CLI, Cursor, OpenCode, and Gemini CLI with one command, recall verbatim facts in
+        &lt;1ms via SQLite WAL + FTS5, and survive arbitrary 200k-token compactions with a deterministic
+        <code>&lt;=280</code>-token tail-anchor ledger.
+      </p>
+      <div class="quickstart-bar">
+        <span>$ npx memlock init</span>
+        <button id="copy-quickstart" class="btn btn-primary" type="button">Copy command</button>
+      </div>
+
+      <nav class="tabs" role="tablist" aria-label="Interactive Demos">
+        <button class="tab-btn active" role="tab" aria-selected="true" data-tab="anchor">
+          1. &lt;=280-Token Tail-Anchor Compiler
+        </button>
+        <button class="tab-btn" role="tab" aria-selected="false" data-tab="bench">
+          2. 200k Compaction Benchmark Explorer
+        </button>
+        <button class="tab-btn" role="tab" aria-selected="false" data-tab="dag">
+          3. Causal DAG &amp; 5-Tool Init Previewer
+        </button>
+      </nav>
+    </section>
+
+    <!-- Tab 1: Tail-Anchor Compiler -->
+    <section id="tab-anchor" class="tab-panel active" role="tabpanel">
+      <div class="grid-2">
+        <div class="card">
+          <h2>Pin Active Constraints &amp; State</h2>
+          <p class="muted">
+            Uses the exact dual-mode token estimator <code>max(bpeApprox, conservative)</code> and priority packer
+            (<code>Goal &gt; Rules &gt; Dead-ends &gt; Todos &gt; Anchors</code>) from <code>src/core/tokenizer.ts</code>
+            and <code>src/core/anchor.ts</code>.
+          </p>
+
+          <div class="preset-row">
+            <button class="btn" type="button" data-preset="sprint">Sprint Preset</button>
+            <button class="btn" type="button" data-preset="adversarial">Adversarial 50KB + CJK Stress</button>
+            <button class="btn" type="button" data-preset="tight">Tight 140-Token Budget</button>
+          </div>
+
+          <div class="grid-2">
+            <div>
+              <label class="field-label" for="anchor-branch">Branch (capped to 24 chars in header)</label>
+              <input id="anchor-branch" type="text" value="feat/sqlite-wal-exoskeleton" />
+            </div>
+            <div>
+              <label class="field-label" for="anchor-budget">Max Token Budget (&lt;= 280): <span id="budget-val">280</span></label>
+              <input id="anchor-budget" type="range" min="40" max="280" value="280" />
+            </div>
+          </div>
+
+          <label class="field-label" for="anchor-goal">G: Active Goal</label>
+          <input id="anchor-goal" type="text" value="Deliver zero-dependency cross-agent memlock v1.0 with <1ms recall and 200k bench proof" />
+
+          <label class="field-label" for="anchor-rules">R: Hard Rules (one per line; negation/critical prioritized)</label>
+          <textarea id="anchor-rules">NEVER add runtime npm dependencies (dependencies must stay {})
+NEVER bind TCP/HTTP ports; stdio JSON-RPC 2.0 MCP only
+Keep tail anchor strictly <= 280 tokens under adversarial inputs
+Always call store.close() in finally before Windows temp cleanup</textarea>
+
+          <label class="field-label" for="anchor-deadends">X: Dead-Ends / Anti-Patterns (one per line)</label>
+          <textarea id="anchor-deadends">Raw FTS5 MATCH throws syntax error on C++ or foo.bar()
+node:sqlite returns null-prototype rows; avoid row.hasOwnProperty</textarea>
+
+          <label class="field-label" for="anchor-todos">T: Open Todos (one per line)</label>
+          <textarea id="anchor-todos">Run pnpm bench --seed 42 and verify 100% budget compliance
+Verify pnpm lint:privacy zero-PII scan across repo</textarea>
+
+          <label class="field-label" for="anchor-anchors">A: File &amp; Symbol Anchors (one per line)</label>
+          <textarea id="anchor-anchors">src/core/store.ts::sanitizeFtsQuery
+src/core/anchor.ts::compileTailAnchor</textarea>
+        </div>
+
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
+            <h2>Compiled Post-<code>/compact</code> Tail Anchor</h2>
+            <button id="copy-anchor" class="btn" type="button">Copy Ledger</button>
+          </div>
+
+          <div class="meter-wrap">
+            <div class="meter-head">
+              <span>Token Ceiling Usage: <strong id="anchor-token-total">0</strong> / <span id="anchor-token-cap">280</span></span>
+              <span id="anchor-status-badge" class="brand-tag">COMPLIANT</span>
+            </div>
+            <div class="meter-track">
+              <div id="anchor-meter-fill" class="meter-fill" style="width:0%"></div>
+            </div>
+          </div>
+
+          <pre id="anchor-output" class="code-block"></pre>
+
+          <div class="grid-4" style="margin-top:14px;">
+            <div class="kpi-card">
+              <div class="muted">BPE Approx</div>
+              <div id="stat-bpe" class="kpi-value">0</div>
+            </div>
+            <div class="kpi-card">
+              <div class="muted">Conservative</div>
+              <div id="stat-cons" class="kpi-value">0</div>
+            </div>
+            <div class="kpi-card">
+              <div class="muted">Truncated</div>
+              <div id="stat-trunc" class="kpi-value">0</div>
+            </div>
+            <div class="kpi-card">
+              <div class="muted">Omitted</div>
+              <div id="stat-omit" class="kpi-value">0</div>
+            </div>
+          </div>
+          <p class="muted" id="section-counts-line" style="margin-top:12px;"></p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 2: 200k Compaction Benchmark Explorer -->
+    <section id="tab-bench" class="tab-panel" role="tabpanel">
+      <div class="grid-4" id="bench-kpis" style="margin-bottom:20px;"></div>
+
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
+          <div>
+            <h2>200k-Token Context Compaction Benchmark (<code>./bench-snapshot.json</code>)</h2>
+            <p class="muted" id="bench-meta">Loading snapshot...</p>
+          </div>
+          <div>
+            <select id="bench-metric-select" aria-label="Select benchmark metric">
+              <option value="retention">Constraint Retention &amp; Negative Guardrails (%)</option>
+              <option value="drift">Silent Drift Rate (%) — Lower is Better</option>
+              <option value="latency">Recall Latency p50 / p99 (ms) &amp; Anchor Budget</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="bench-bars"></div>
+
+        <div style="margin-top:18px;overflow-x:auto;">
+          <table class="data-table" id="bench-table">
+            <thead>
+              <tr>
+                <th>Strategy</th>
+                <th>Constraint Retention</th>
+                <th>Negative Guardrails</th>
+                <th>Silent Drift</th>
+                <th>Recall p50 / p99</th>
+                <th>Max Anchor Tokens</th>
+                <th>Budget Compliance</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 3: Causal DAG & 5-Tool Init Previewer -->
+    <section id="tab-dag" class="tab-panel" role="tabpanel">
+      <div class="grid-2">
+        <div class="card">
+          <h2>Interactive Causal SHA-256 DAG</h2>
+          <p class="muted">
+            Simulate append-only DAG nodes, branch forks, 2-parent merges, and <code>done</code> LWW state transitions.
+          </p>
+          <div class="preset-row">
+            <button class="btn btn-primary" type="button" data-dag-action="rule">+ Pin Rule</button>
+            <button class="btn" type="button" data-dag-action="fork">Fork Branch</button>
+            <button class="btn" type="button" data-dag-action="done">Mark Todo Done</button>
+            <button class="btn" type="button" data-dag-action="merge">2-Parent Merge</button>
+            <button class="btn" type="button" data-dag-action="reset">Reset</button>
+          </div>
+          <div id="dag-svg-wrap" class="dag-svg-wrap"></div>
+          <div style="margin-top:12px;max-height:240px;overflow:auto;">
+            <table class="data-table" id="dag-table">
+              <thead>
+                <tr>
+                  <th>Seq</th>
+                  <th>ID (SHA-256)</th>
+                  <th>Kind / Branch</th>
+                  <th>HLC Timestamp</th>
+                  <th>Content</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>5-Tool <code>npx memlock init</code> Config Previewer</h2>
+          <p class="muted">
+            Zero-clobber adapters preserve existing user JSON/TOML/Markdown outside markers. Inspect generated artifacts per CLI:
+          </p>
+          <div class="preset-row" id="adapter-tool-buttons">
+            <button class="btn btn-primary" type="button" data-tool="claude-code">claude-code</button>
+            <button class="btn" type="button" data-tool="codex-cli">codex-cli</button>
+            <button class="btn" type="button" data-tool="cursor">cursor</button>
+            <button class="btn" type="button" data-tool="opencode">opencode</button>
+            <button class="btn" type="button" data-tool="gemini-cli">gemini-cli</button>
+          </div>
+          <div id="adapter-files-list"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer container">
+    <strong>memlock</strong> · MIT License · Copyright (c) 2026 EmbrainTech · Zero runtime dependencies · Zero open HTTP ports
+  </footer>
+
+  <script src="./app.js"></script>
+</body>
+</html>
