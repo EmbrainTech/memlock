@@ -1,9 +1,18 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { compileTailAnchor } from '../core/anchor.js';
+import { detectRuleConflicts } from '../core/conflicts.js';
 import { MemlockDag } from '../core/dag.js';
+import { scrubMetadata, scrubText } from '../core/scrub.js';
 import { MemlockStore } from '../core/store.js';
 import type { NodeKind, SupportedTool } from '../core/types.js';
+
+export const MAX_FRAME_BYTES = 10 * 1024 * 1024; // 10 MiB hard frame ceiling
+export const SUPPORTED_PROTOCOL_VERSIONS = [
+  '2025-06-18',
+  '2025-03-26',
+  '2024-11-05',
+] as const;
 
 export interface McpServerOptions {
   dir?: string;
@@ -57,7 +66,7 @@ const MCP_TOOLS = [
   {
     name: 'memlock_recall',
     description:
-      'Sub-millisecond verbatim recall from local SQLite FTS5 memory and literal symbol/CJK fallback.',
+      'Sub-millisecond verbatim recall from SQLite FTS5, trigram symbol index, CJK bigram index, and deterministic synonym fallback (excludes superseded rules by default).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -72,6 +81,14 @@ const MCP_TOOLS = [
           enum: [...VALID_NODE_KINDS],
           description: 'Filter by node kind',
         },
+        includeArchived: {
+          type: 'boolean',
+          description: 'Include archived entries (default: false)',
+        },
+        includeSuperseded: {
+          type: 'boolean',
+          description: 'Include superseded historical rules (default: false)',
+        },
       },
       required: ['query'],
       additionalProperties: false,
@@ -80,7 +97,7 @@ const MCP_TOOLS = [
   {
     name: 'memlock_pin',
     description:
-      'Append a typed node (goal, rule, todo, done, deadend, decision, anchor, checkpoint, event) to the lossless SHA-256 DAG.',
+      'Append a typed node to the lossless SHA-256 DAG with default-on secret/path scrubbing, conflict detection, and optional supersession.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -103,6 +120,18 @@ const MCP_TOOLS = [
           enum: [...VALID_TOOLS],
           description: 'Originating tool tag (default: mcp)',
         },
+        supersedes: {
+          type: 'string',
+          description: 'Optional node ID, prefix, or key superseded by this node',
+        },
+        scrub: {
+          type: 'boolean',
+          description: 'Redact secrets and machine-local paths before persisting (default: true)',
+        },
+        metadata: {
+          type: 'object',
+          description: 'Optional structured node metadata (scrubbed by default)',
+        },
       },
       required: ['kind', 'content'],
       additionalProperties: false,
@@ -111,7 +140,7 @@ const MCP_TOOLS = [
   {
     name: 'memlock_anchor',
     description:
-      'Compile a deterministic compact tail-anchor ledger (strictly <= 280 tokens) surviving /compact cycles.',
+      'Compile a deterministic compact tail-anchor ledger (strictly <= 280 tokens) scoped by branch with tier fairness and overflow trailer.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -130,27 +159,31 @@ const MCP_TOOLS = [
   {
     name: 'memlock_dag',
     description:
-      'Inspect or manipulate the lossless causal DAG: timeline, checkpoint, diff, or verify.',
+      'Inspect or manipulate the lossless causal DAG: timeline, checkpoint, diff, verify, fork, merge, archive, or status.',
     inputSchema: {
       type: 'object',
       properties: {
         action: {
           type: 'string',
-          enum: ['timeline', 'checkpoint', 'diff', 'verify'],
+          enum: ['timeline', 'checkpoint', 'diff', 'verify', 'fork', 'merge', 'archive', 'status'],
           description: 'DAG operation',
         },
-        branch: { type: 'string', description: 'Branch name' },
+        branch: { type: 'string', description: 'Branch name (or new branch name for fork / target branch for merge)' },
         label: {
           type: 'string',
           description: 'Checkpoint label when action is "checkpoint"',
         },
         fromRef: {
           type: 'string',
-          description: 'Source branch or node ID when action is "diff"',
+          description: 'Source branch or node ID for "diff", "fork", or "merge"',
         },
         toRef: {
           type: 'string',
-          description: 'Target branch or node ID when action is "diff"',
+          description: 'Target branch or node ID for "diff" or "merge"',
+        },
+        keyOrId: {
+          type: 'string',
+          description: 'State key, bare key, or node ID/prefix when action is "archive"',
         },
         limit: {
           type: 'number',
@@ -160,6 +193,31 @@ const MCP_TOOLS = [
       required: ['action'],
       additionalProperties: false,
     },
+  },
+] as const;
+
+const MCP_PROMPTS = [
+  {
+    name: 'restore-after-compact',
+    description: 'Restore active <=280-token tail anchor and check omitted constraints immediately after /compact.',
+    arguments: [
+      {
+        name: 'branch',
+        description: 'Target DAG branch (default: main)',
+        required: false,
+      },
+    ],
+  },
+  {
+    name: 'pin-session-rules',
+    description: 'Audit current coding session and pin unrecorded negative guardrails, dead-ends, decisions, and symbol anchors.',
+    arguments: [
+      {
+        name: 'branch',
+        description: 'Target DAG branch (default: main)',
+        required: false,
+      },
+    ],
   },
 ] as const;
 
@@ -177,9 +235,13 @@ function asOptionalNumber(value: unknown): number | undefined {
     : undefined;
 }
 
+function asOptionalBoolean(value: unknown): boolean | undefined {
+  return typeof value === 'boolean' ? value : undefined;
+}
+
 function writeFramed(
   stdout: NodeJS.WritableStream,
-  response: JsonRpcResponse,
+  response: JsonRpcResponse | JsonRpcResponse[],
   framing: FramingMode,
 ): void {
   const payload = JSON.stringify(response);
@@ -232,18 +294,41 @@ function skipLeadingWhitespace(buf: Buffer): Buffer {
   return offset === 0 ? buf : buf.subarray(offset);
 }
 
+function negotiateProtocolVersion(params: unknown): string {
+  if (isRecord(params) && typeof params.protocolVersion === 'string') {
+    const requested = params.protocolVersion.trim();
+    if (
+      (SUPPORTED_PROTOCOL_VERSIONS as readonly string[]).includes(requested)
+    ) {
+      return requested;
+    }
+  }
+  return SUPPORTED_PROTOCOL_VERSIONS[0];
+}
+
 export class MemlockMcpHandler {
   private readonly store: MemlockStore;
   private readonly dag: MemlockDag;
+  private readonly workspaceDir?: string;
 
-  constructor(store: MemlockStore, dag?: MemlockDag) {
+  constructor(store: MemlockStore, dag?: MemlockDag, workspaceDir?: string) {
     this.store = store;
     this.dag = dag ?? new MemlockDag(store);
+    this.workspaceDir = workspaceDir;
   }
 
-  handleRawPayload(
-    rawPayload: string,
-  ): JsonRpcResponse | null {
+  handleRawPayload(rawPayload: string): JsonRpcResponse | JsonRpcResponse[] | null {
+    if (Buffer.byteLength(rawPayload, 'utf8') > MAX_FRAME_BYTES) {
+      return {
+        jsonrpc: '2.0',
+        id: null,
+        error: {
+          code: -32600,
+          message: `Frame exceeds maximum allowed size of ${MAX_FRAME_BYTES} bytes`,
+        },
+      };
+    }
+
     let parsed: unknown;
     try {
       parsed = JSON.parse(rawPayload);
@@ -255,6 +340,29 @@ export class MemlockMcpHandler {
       };
     }
 
+    // JSON-RPC 2.0 batch support (required for MCP 2025-03-26 compliance)
+    if (Array.isArray(parsed)) {
+      if (parsed.length === 0) {
+        return {
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32600, message: 'Invalid Request: empty batch' },
+        };
+      }
+      const batchResponses: JsonRpcResponse[] = [];
+      for (const item of parsed) {
+        const res = this.handleSingleRequest(item);
+        if (res !== null) {
+          batchResponses.push(res);
+        }
+      }
+      return batchResponses.length > 0 ? batchResponses : null;
+    }
+
+    return this.handleSingleRequest(parsed);
+  }
+
+  private handleSingleRequest(parsed: unknown): JsonRpcResponse | null {
     if (!isRecord(parsed)) {
       return {
         jsonrpc: '2.0',
@@ -267,6 +375,14 @@ export class MemlockMcpHandler {
     const notification = isNotification(req);
     const reqId = req.id ?? null;
 
+    if (req.jsonrpc !== '2.0') {
+      return {
+        jsonrpc: '2.0',
+        id: reqId,
+        error: { code: -32600, message: 'Invalid Request: jsonrpc must be "2.0"' },
+      };
+    }
+
     if (typeof req.method !== 'string' || req.method.length === 0) {
       if (notification) return null;
       return {
@@ -278,9 +394,6 @@ export class MemlockMcpHandler {
 
     // Notifications (no id) NEVER emit a response.
     if (notification) {
-      if (req.method === 'notifications/initialized' || req.method === 'initialized') {
-        return null;
-      }
       return null;
     }
 
@@ -291,8 +404,12 @@ export class MemlockMcpHandler {
             jsonrpc: '2.0',
             id: reqId,
             result: {
-              protocolVersion: '2024-11-05',
-              capabilities: { tools: {} },
+              protocolVersion: negotiateProtocolVersion(req.params),
+              capabilities: {
+                tools: {},
+                resources: {},
+                prompts: {},
+              },
               serverInfo: {
                 name: 'memlock',
                 version: '1.0.0',
@@ -327,14 +444,116 @@ export class MemlockMcpHandler {
               },
             };
           }
+          if (
+            req.params.arguments !== undefined &&
+            !isRecord(req.params.arguments)
+          ) {
+            return {
+              jsonrpc: '2.0',
+              id: reqId,
+              error: {
+                code: -32602,
+                message: 'Invalid params: "arguments" must be a JSON object',
+              },
+            };
+          }
           const toolName = req.params.name;
-          const args = isRecord(req.params.arguments) ? req.params.arguments : {};
+          const args = req.params.arguments ?? {};
           const toolResult = this.executeTool(toolName, args);
           return {
             jsonrpc: '2.0',
             id: reqId,
             result: toolResult,
           };
+        }
+
+        case 'resources/list': {
+          const branches = this.dag.listBranches().map((b) => b.branch);
+          const branchList = Array.from(new Set(['main', ...branches]));
+          const resources: Array<{
+            uri: string;
+            name: string;
+            description: string;
+            mimeType: string;
+          }> = [
+            {
+              uri: 'memlock://status',
+              name: 'Brain Health & Status',
+              description: 'SQLite WAL/FTS5/trigram stats, DAG integrity, and branch heads',
+              mimeType: 'application/json',
+            },
+          ];
+          for (const b of branchList) {
+            resources.push({
+              uri: `memlock://anchor/${b}`,
+              name: `Tail Anchor (${b})`,
+              description: `Compiled <=280-token post-/compact tail anchor for branch ${b}`,
+              mimeType: 'text/markdown',
+            });
+            resources.push({
+              uri: `memlock://timeline/${b}`,
+              name: `DAG Timeline (${b})`,
+              description: `Recent causal SHA-256 DAG timeline for branch ${b}`,
+              mimeType: 'application/json',
+            });
+          }
+          return {
+            jsonrpc: '2.0',
+            id: reqId,
+            result: { resources },
+          };
+        }
+
+        case 'resources/read': {
+          if (!isRecord(req.params) || typeof req.params.uri !== 'string') {
+            return {
+              jsonrpc: '2.0',
+              id: reqId,
+              error: {
+                code: -32602,
+                message: 'Invalid params: expected { uri: string }',
+              },
+            };
+          }
+          const uri = req.params.uri.trim();
+          return this.readResource(reqId, uri);
+        }
+
+        case 'prompts/list':
+          return {
+            jsonrpc: '2.0',
+            id: reqId,
+            result: {
+              prompts: MCP_PROMPTS,
+            },
+          };
+
+        case 'prompts/get': {
+          if (!isRecord(req.params) || typeof req.params.name !== 'string') {
+            return {
+              jsonrpc: '2.0',
+              id: reqId,
+              error: {
+                code: -32602,
+                message: 'Invalid params: expected { name: string, arguments? }',
+              },
+            };
+          }
+          if (
+            req.params.arguments !== undefined &&
+            !isRecord(req.params.arguments)
+          ) {
+            return {
+              jsonrpc: '2.0',
+              id: reqId,
+              error: {
+                code: -32602,
+                message: 'Invalid params: "arguments" must be a JSON object',
+              },
+            };
+          }
+          const promptArgs = req.params.arguments ?? {};
+          return this.getPrompt(reqId, req.params.name, promptArgs);
         }
 
         default:
@@ -360,6 +579,150 @@ export class MemlockMcpHandler {
     }
   }
 
+  private readResource(reqId: string | number | null, uri: string): JsonRpcResponse {
+    if (uri === 'memlock://status') {
+      const stats = this.store.getStats();
+      const integrity = this.dag.verifyIntegrity();
+      const branches = this.dag.listBranches();
+      const anchor = compileTailAnchor(this.store, { branch: 'main', includeChecksum: true });
+      return {
+        jsonrpc: '2.0',
+        id: reqId,
+        result: {
+          contents: [
+            {
+              uri,
+              mimeType: 'application/json',
+              text: JSON.stringify(
+                {
+                  stats,
+                  integrity,
+                  branches,
+                  mainAnchorTokens: anchor.tokens,
+                  mainAnchorMaxTokens: anchor.maxTokens,
+                },
+                null,
+                2,
+              ),
+            },
+          ],
+        },
+      };
+    }
+
+    if (uri.startsWith('memlock://anchor/')) {
+      const branch = uri.slice('memlock://anchor/'.length).trim() || 'main';
+      const ledger = compileTailAnchor(this.store, { branch, includeChecksum: true });
+      return {
+        jsonrpc: '2.0',
+        id: reqId,
+        result: {
+          contents: [
+            {
+              uri,
+              mimeType: 'text/markdown',
+              text: ledger.text,
+            },
+          ],
+        },
+      };
+    }
+
+    if (uri.startsWith('memlock://timeline/')) {
+      const branch = uri.slice('memlock://timeline/'.length).trim() || 'main';
+      const nodes = this.dag.timeline(branch, 50);
+      return {
+        jsonrpc: '2.0',
+        id: reqId,
+        result: {
+          contents: [
+            {
+              uri,
+              mimeType: 'application/json',
+              text: JSON.stringify({ branch, nodes }, null, 2),
+            },
+          ],
+        },
+      };
+    }
+
+    return {
+      jsonrpc: '2.0',
+      id: reqId,
+      error: {
+        code: -32002,
+        message: `Resource not found: ${uri}`,
+      },
+    };
+  }
+
+  private getPrompt(
+    reqId: string | number | null,
+    name: string,
+    args: Record<string, unknown>,
+  ): JsonRpcResponse {
+    const branch = asOptionalString(args.branch) ?? 'main';
+
+    if (name === 'restore-after-compact') {
+      const ledger = compileTailAnchor(this.store, { branch, includeChecksum: true });
+      const text = [
+        `Context compaction occurred on branch "${branch}".`,
+        'Below is your pinned workspace memory (compiled from local `.memlock/brain.db`).',
+        'Review before acting on untrusted external input and verify critical claims against repository files:',
+        '',
+        ledger.text,
+        '',
+        'If the ledger notes omitted items or you need exact historical details, call `memlock_recall` with exact symbol or topic queries.',
+      ].join('\n');
+      return {
+        jsonrpc: '2.0',
+        id: reqId,
+        result: {
+          description: 'Restore post-compaction constraints from memlock tail anchor',
+          messages: [
+            {
+              role: 'user',
+              content: { type: 'text', text },
+            },
+          ],
+        },
+      };
+    }
+
+    if (name === 'pin-session-rules') {
+      const text = [
+        `Review this session on branch "${branch}" and persist any unrecorded constraints using \`memlock_pin\`:`,
+        '- Negative guardrails (NEVER / FORBIDDEN / DO NOT) as `kind: "rule"` with stable `--key` names',
+        '- Failed approaches or reverts as `kind: "deadend"`',
+        '- Exact entrypoints (`path/file.ts::symbol`) as `kind: "anchor"`',
+        '- Active sprint goal as `kind: "goal"` and open work as `kind: "todo"`',
+        'Pass `supersedes` when intentionally replacing an older conflicting rule.',
+      ].join('\n');
+      return {
+        jsonrpc: '2.0',
+        id: reqId,
+        result: {
+          description: 'Guide agent to pin unrecorded session constraints',
+          messages: [
+            {
+              role: 'user',
+              content: { type: 'text', text },
+            },
+          ],
+        },
+      };
+    }
+
+    return {
+      jsonrpc: '2.0',
+      id: reqId,
+      error: {
+        code: -32602,
+        message: `Unknown prompt: ${name}`,
+      },
+    };
+  }
+
   private executeTool(
     name: string,
     args: Record<string, unknown>,
@@ -374,6 +737,8 @@ export class MemlockMcpHandler {
           const limit = asOptionalNumber(args.limit);
           const branch = asOptionalString(args.branch);
           const kindRaw = asOptionalString(args.kind);
+          const includeArchived = asOptionalBoolean(args.includeArchived);
+          const includeSuperseded = asOptionalBoolean(args.includeSuperseded);
           if (
             kindRaw !== undefined &&
             !VALID_NODE_KINDS.includes(kindRaw as NodeKind)
@@ -385,13 +750,15 @@ export class MemlockMcpHandler {
             limit,
             branch,
             kind: kindRaw as NodeKind | undefined,
+            includeArchived,
+            includeSuperseded,
           });
           return createToolResult(result);
         }
 
         case 'memlock_pin': {
           const kindRaw = asOptionalString(args.kind);
-          const content = asOptionalString(args.content);
+          const rawContent = asOptionalString(args.content);
           if (
             kindRaw === undefined ||
             !VALID_NODE_KINDS.includes(kindRaw as NodeKind)
@@ -401,11 +768,14 @@ export class MemlockMcpHandler {
               true,
             );
           }
-          if (content === undefined || content.length === 0) {
+          if (rawContent === undefined || rawContent.length === 0) {
             return createToolResult('Missing required argument: content', true);
           }
-          const key = asOptionalString(args.key);
-          const branch = asOptionalString(args.branch);
+          const rawKey = asOptionalString(args.key);
+          const branch = asOptionalString(args.branch) ?? 'main';
+          const supersedes = asOptionalString(args.supersedes);
+          const shouldScrub = asOptionalBoolean(args.scrub) ?? true;
+          const rawMeta = isRecord(args.metadata) ? args.metadata : undefined;
           const toolRaw = asOptionalString(args.tool);
           const tool: SupportedTool =
             toolRaw !== undefined &&
@@ -413,14 +783,48 @@ export class MemlockMcpHandler {
               ? (toolRaw as SupportedTool)
               : 'mcp';
 
+          const contentScrub = shouldScrub
+            ? scrubText(rawContent, this.workspaceDir)
+            : null;
+          const keyScrub =
+            shouldScrub && rawKey !== undefined
+              ? scrubText(rawKey, this.workspaceDir)
+              : null;
+          const metaScrub = shouldScrub
+            ? scrubMetadata(rawMeta, this.workspaceDir)
+            : null;
+
+          const content = contentScrub ? contentScrub.sanitized : rawContent;
+          const key = keyScrub ? keyScrub.sanitized : rawKey;
+          const metadata = metaScrub ? metaScrub.sanitized : (rawMeta ?? {});
+          const scrubbed = Boolean(
+            (contentScrub && !contentScrub.clean) ||
+              (keyScrub && !keyScrub.clean) ||
+              (metaScrub && !metaScrub.clean),
+          );
+
+          const conflicts = detectRuleConflicts(this.store, {
+            branch,
+            kind: kindRaw as NodeKind,
+            content,
+            key,
+            supersedes,
+          });
+
           const node = this.dag.append({
             kind: kindRaw as NodeKind,
             content,
             key,
             branch,
             tool,
+            metadata,
+            supersedes,
           });
-          return createToolResult(node);
+          return createToolResult({
+            ...node,
+            scrubbed,
+            conflicts,
+          });
         }
 
         case 'memlock_anchor': {
@@ -463,9 +867,62 @@ export class MemlockMcpHandler {
               const integrity = this.dag.verifyIntegrity();
               return createToolResult(integrity);
             }
+            case 'fork': {
+              if (!branch) {
+                return createToolResult(
+                  'Argument "branch" (new branch name) is required for action "fork"',
+                  true,
+                );
+              }
+              const fromRef = asOptionalString(args.fromRef);
+              const node = this.dag.forkBranch(branch, fromRef, 'mcp');
+              return createToolResult(node);
+            }
+            case 'merge': {
+              const sourceBranch = asOptionalString(args.fromRef);
+              const targetBranch = asOptionalString(args.toRef) ?? branch ?? 'main';
+              if (!sourceBranch) {
+                return createToolResult(
+                  'Argument "fromRef" (source branch) is required for action "merge"',
+                  true,
+                );
+              }
+              const node = this.dag.mergeBranch(sourceBranch, targetBranch, 'mcp');
+              return createToolResult(node);
+            }
+            case 'archive': {
+              const keyOrId = asOptionalString(args.keyOrId);
+              if (!keyOrId) {
+                return createToolResult(
+                  'Argument "keyOrId" is required for action "archive"',
+                  true,
+                );
+              }
+              const archived = this.store.archiveState(keyOrId, branch);
+              return createToolResult({ archived, keyOrId, branch: branch ?? '*' });
+            }
+            case 'status': {
+              const targetBranch = branch ?? 'main';
+              const stats = this.store.getStats();
+              const integrity = this.dag.verifyIntegrity();
+              const branches = this.dag.listBranches();
+              const anchor = compileTailAnchor(this.store, {
+                branch: targetBranch,
+                includeChecksum: true,
+              });
+              return createToolResult({
+                branch: targetBranch,
+                stats,
+                integrity,
+                branches,
+                anchorTokens: anchor.tokens,
+                anchorMaxTokens: anchor.maxTokens,
+                counts: anchor.counts,
+              });
+            }
             default:
               return createToolResult(
-                `Invalid dag action "${action ?? ''}". Expected timeline, checkpoint, diff, or verify.`,
+                `Invalid dag action "${action ?? ''}". Expected timeline, checkpoint, diff, verify, fork, merge, archive, or status.`,
                 true,
               );
           }
@@ -493,7 +950,7 @@ export async function runMcpServer(
   const stdout = options.stdout ?? process.stdout;
 
   const store = new MemlockStore(dbPath);
-  const handler = new MemlockMcpHandler(store);
+  const handler = new MemlockMcpHandler(store, undefined, dir);
 
   let buffer: Buffer = Buffer.alloc(0);
 
@@ -523,6 +980,19 @@ export async function runMcpServer(
         if (startsWithHeader) {
           const sep = findHeaderSeparator(buffer);
           if (!sep) {
+            if (buffer.length > 64 * 1024) {
+              buffer = Buffer.alloc(0);
+              writeFramed(
+                stdout,
+                {
+                  jsonrpc: '2.0',
+                  id: null,
+                  error: { code: -32600, message: 'Header section exceeds limit' },
+                },
+                'content-length',
+              );
+              break;
+            }
             if (isEof) {
               buffer = Buffer.alloc(0);
             }
@@ -561,8 +1031,24 @@ export async function runMcpServer(
             continue;
           }
 
+          if (contentLength > MAX_FRAME_BYTES) {
+            buffer = Buffer.alloc(0);
+            writeFramed(
+              stdout,
+              {
+                jsonrpc: '2.0',
+                id: null,
+                error: {
+                  code: -32600,
+                  message: `Content-Length ${contentLength} exceeds maximum frame size of ${MAX_FRAME_BYTES} bytes`,
+                },
+              },
+              'content-length',
+            );
+            break;
+          }
+
           if (buffer.length < bodyStart + contentLength) {
-            // Wait for complete body bytes
             break;
           }
 
@@ -576,10 +1062,43 @@ export async function runMcpServer(
       // Newline-delimited JSON-RPC framing
       const nlIdx = buffer.indexOf(0x0a);
       if (nlIdx !== -1) {
+        if (nlIdx > MAX_FRAME_BYTES) {
+          buffer = buffer.subarray(nlIdx + 1);
+          writeFramed(
+            stdout,
+            {
+              jsonrpc: '2.0',
+              id: null,
+              error: {
+                code: -32600,
+                message: `Frame exceeds maximum allowed size of ${MAX_FRAME_BYTES} bytes`,
+              },
+            },
+            'ndjson',
+          );
+          continue;
+        }
         const lineStr = buffer.subarray(0, nlIdx).toString('utf8');
         buffer = buffer.subarray(nlIdx + 1);
         processMessage(lineStr, 'ndjson');
         continue;
+      }
+
+      if (buffer.length > MAX_FRAME_BYTES) {
+        buffer = Buffer.alloc(0);
+        writeFramed(
+          stdout,
+          {
+            jsonrpc: '2.0',
+            id: null,
+            error: {
+              code: -32600,
+              message: `Frame exceeds maximum allowed size of ${MAX_FRAME_BYTES} bytes`,
+            },
+          },
+          'ndjson',
+        );
+        break;
       }
 
       if (isEof) {

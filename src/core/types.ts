@@ -28,6 +28,7 @@ export interface DagNodeInput {
   metadata?: Record<string, unknown>;
   hlcTs?: string;
   createdAtMs?: number;
+  supersedes?: string;
 }
 
 export interface DagNode {
@@ -42,6 +43,7 @@ export interface DagNode {
   parents: string[];
   hlcTs: string;
   createdAtMs: number;
+  supersededBy?: string | null;
 }
 
 export interface RecallOptions {
@@ -50,7 +52,16 @@ export interface RecallOptions {
   branch?: string;
   kind?: NodeKind;
   includeArchived?: boolean;
+  includeSuperseded?: boolean;
 }
+
+export type RecallMatchMode =
+  | 'fts5-phrase'
+  | 'fts5-tokens'
+  | 'fts5-trigram'
+  | 'fts5-cjk-bigram'
+  | 'literal-symbol'
+  | 'synonym-fallback';
 
 export interface RecallMatch {
   id: string;
@@ -62,9 +73,11 @@ export interface RecallMatch {
   content: string;
   snippet: string;
   score: number;
-  matchMode: 'fts5-phrase' | 'fts5-tokens' | 'literal-symbol';
+  matchMode: RecallMatchMode;
   createdAtMs: number;
   hlcTs: string;
+  superseded: boolean;
+  supersededBy?: string;
 }
 
 export interface RecallResult {
@@ -116,8 +129,15 @@ export interface SyncManifest {
   exportedAtMs: number;
   sourceTool: SupportedTool;
   cursorSeq: number;
+  truncated?: boolean;
   nodes: DagNode[];
   branchHeads: Record<string, string>;
+  activeStates?: ActiveStateRecord[];
+  branchSuperseded?: Array<{
+    branch: string;
+    nodeId: string;
+    supersededBy: string;
+  }>;
 }
 
 export interface SyncApplyResult {
@@ -149,7 +169,15 @@ export interface ActiveStateRecord {
   nodeId: string;
   hlcTs: string;
   updatedAtMs: number;
-  branch?: string;
+  branch: string;
+}
+
+export interface ConflictWarning {
+  existingNodeId: string;
+  existingKey: string;
+  existingContent: string;
+  reason: 'opposite-polarity' | 'conflicting-threshold';
+  overlapTerms: string[];
 }
 
 export interface IntegrityReport {
@@ -172,26 +200,51 @@ export interface BenchmarkRunOptions {
   targetTokens?: number; // default 200_000
   compactionIntervalTokens?: number; // default 40_000
   domains?: Array<'refactor-ts' | 'security-auth' | 'distributed-wal' | 'api-migration'>;
+  skipScaleCheck?: boolean;
 }
 
+export type BenchmarkStrategyId =
+  | 'sliding-window'
+  | 'rolling-summary'
+  | 'extractive-rule-summary'
+  | 'bm25-recency-rag'
+  | 'memlock-exoskeleton';
+
 export interface StrategyBenchmarkMetrics {
-  strategy: 'sliding-window' | 'naive-rolling-summary' | 'flat-keyword-memory' | 'memlock-exoskeleton';
+  strategy: BenchmarkStrategyId;
   totalConstraints: number;
   retainedConstraints: number;
   constraintRetentionPct: number;
   negativeGuardrailsTotal: number;
   negativeGuardrailsSurvived: number;
   negativeGuardrailSurvivalPct: number;
+  adversarialTotal: number;
+  adversarialPassed: number;
+  adversarialPassPct: number;
   silentDriftEvents: number;
   silentDriftRatePct: number;
   recallLatencyP50Ms: number;
   recallLatencyP99Ms: number;
+  alwaysOnAnchorTokensMax: number;
+  maxTotalScoredTokens: number;
   anchorTokensMax: number;
   anchorBudgetCompliancePct: number;
 }
 
+export interface ScaleBenchmarkMetrics {
+  nodeCount: number;
+  verifyIntegrityMs: number;
+  ftsRecallP50Ms: number;
+  ftsRecallP99Ms: number;
+  symbolRecallMs: number;
+  cjkCompoundRecallMs: number;
+  paraphraseRecallMs: number;
+  fiftyRuleAnchorTokens: number;
+  fiftyRuleAnchorHasDeadendAndTodo: boolean;
+}
+
 export interface BenchmarkSuiteReport {
-  version: '1.0.0';
+  version: '2.0.0';
   seed: number;
   targetTokens: number;
   compactionIntervalTokens: number;
@@ -199,4 +252,5 @@ export interface BenchmarkSuiteReport {
   trajectories: number;
   generatedAtIso: string;
   strategies: StrategyBenchmarkMetrics[];
+  scale10k?: ScaleBenchmarkMetrics;
 }

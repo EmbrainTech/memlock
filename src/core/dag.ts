@@ -1,9 +1,8 @@
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-
-type SqlParam = string | number | bigint | Uint8Array | null;
 import {
   MemlockStore,
+  indexNodeInFts,
   parseDagNodeRow,
   rowNullableString,
   rowNumber,
@@ -18,6 +17,8 @@ import type {
   SupportedTool,
 } from './types.js';
 
+type SqlParam = string | number | bigint | Uint8Array | null;
+
 const NEGATION_RE = /\b(NEVER|FORBIDDEN|MUST\s+NOT|DO\s+NOT|PROHIBITED)\b|禁止|严禁|绝不|不得/i;
 
 export interface CanonicalNodeIdInput {
@@ -28,20 +29,46 @@ export interface CanonicalNodeIdInput {
   content: string;
   parents: string[];
   hlcTs: string;
+  metadata?: Record<string, unknown>;
+}
+
+function canonicalizeValue(value: unknown): unknown {
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeValue);
+  }
+  const sorted: Record<string, unknown> = {};
+  const keys = Object.keys(value as Record<string, unknown>).sort();
+  for (const k of keys) {
+    const v = (value as Record<string, unknown>)[k];
+    if (v !== undefined) {
+      sorted[k] = canonicalizeValue(v);
+    }
+  }
+  return sorted;
 }
 
 export function computeNodeId(input: CanonicalNodeIdInput): string {
   const sortedParents = Array.from(new Set(input.parents)).sort();
-  const canonical = JSON.stringify({
+  const canonicalMeta =
+    input.metadata && Object.keys(input.metadata).length > 0
+      ? (canonicalizeValue(input.metadata) as Record<string, unknown>)
+      : undefined;
+  const hasMeta = canonicalMeta !== undefined && Object.keys(canonicalMeta).length > 0;
+
+  const payload: Record<string, unknown> = {
     branch: input.branch,
     content: input.content,
     hlcTs: input.hlcTs,
     key: input.key,
     kind: input.kind,
+    ...(hasMeta ? { metadata: canonicalMeta } : {}),
     parents: sortedParents,
     tool: input.tool,
-  });
-  return createHash('sha256').update(canonical, 'utf8').digest('hex');
+  };
+  return createHash('sha256').update(JSON.stringify(payload), 'utf8').digest('hex');
 }
 
 function sanitizeToolTag(tool: string): string {
@@ -90,7 +117,148 @@ function defaultPriorityForNode(kind: NodeKind, content: string): number {
   }
 }
 
-export function applyNodeActiveState(db: DatabaseSync, node: DagNode): number {
+export function markBranchSuperseded(
+  db: DatabaseSync,
+  branch: string,
+  oldNodeId: string,
+  newNodeId: string
+): void {
+  if (!oldNodeId || !newNodeId || oldNodeId === newNodeId) return;
+  db.prepare(
+    'INSERT INTO branch_superseded (branch, node_id, superseded_by) VALUES (?, ?, ?) ON CONFLICT(branch, node_id) DO UPDATE SET superseded_by = excluded.superseded_by'
+  ).run(branch, oldNodeId, newNodeId);
+}
+
+export function replayBranchActiveStateMerge(
+  db: DatabaseSync,
+  sourceBranch: string,
+  targetBranch: string
+): number {
+  let changes = 0;
+  const sourceActiveRows = db
+    .prepare(
+      `
+      SELECT state_key, kind, content, priority, status, node_id, hlc_ts, updated_at_ms
+      FROM active_state
+      WHERE branch = ?
+      ORDER BY hlc_ts ASC, node_id ASC
+    `
+    )
+    .all(sourceBranch) as Array<Record<string, unknown>>;
+
+  const selectTarget = db.prepare(
+    'SELECT node_id, hlc_ts, status, updated_at_ms FROM active_state WHERE branch = ? AND state_key = ?'
+  );
+  const insertTarget = db.prepare(
+    `
+    INSERT INTO active_state (branch, state_key, kind, content, priority, status, node_id, hlc_ts, updated_at_ms)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `
+  );
+  const updateTarget = db.prepare(
+    `
+    UPDATE active_state
+    SET kind = ?, content = ?, priority = ?, status = ?, node_id = ?, hlc_ts = ?, updated_at_ms = ?
+    WHERE branch = ? AND state_key = ?
+  `
+  );
+
+  for (const row of sourceActiveRows) {
+    const srcStateKey = rowString(row, 'state_key');
+    const kind = rowString(row, 'kind') as NodeKind;
+    const targetStateKey =
+      kind === 'goal' && srcStateKey === `goal:${sourceBranch}`
+        ? `goal:${targetBranch}`
+        : srcStateKey;
+    const content = rowString(row, 'content');
+    const priority = rowNumber(row, 'priority', 50);
+    const status = rowString(row, 'status', 'active');
+    const srcNodeId = rowString(row, 'node_id');
+    const srcHlc = rowString(row, 'hlc_ts');
+    const srcUpdatedAt = rowNumber(row, 'updated_at_ms');
+
+    const existing = selectTarget.get(targetBranch, targetStateKey) as
+      | Record<string, unknown>
+      | undefined;
+    if (!existing) {
+      const res = insertTarget.run(
+        targetBranch,
+        targetStateKey,
+        kind,
+        content,
+        priority,
+        status,
+        srcNodeId,
+        srcHlc,
+        srcUpdatedAt
+      );
+      changes += Number(res.changes);
+    } else {
+      const exHlc = rowString(existing, 'hlc_ts');
+      const exId = rowString(existing, 'node_id');
+      const cmp = compareHlcAndId(srcHlc, srcNodeId, exHlc, exId);
+      if (cmp > 0) {
+        const res = updateTarget.run(
+          kind,
+          content,
+          priority,
+          status,
+          srcNodeId,
+          srcHlc,
+          srcUpdatedAt,
+          targetBranch,
+          targetStateKey
+        );
+        changes += Number(res.changes);
+        markBranchSuperseded(db, targetBranch, exId, srcNodeId);
+      } else if (
+        cmp === 0 &&
+        status === 'archived' &&
+        rowString(existing, 'status') !== 'archived' &&
+        srcUpdatedAt >= rowNumber(existing, 'updated_at_ms', 0)
+      ) {
+        const res = updateTarget.run(
+          kind,
+          content,
+          priority,
+          status,
+          srcNodeId,
+          srcHlc,
+          srcUpdatedAt,
+          targetBranch,
+          targetStateKey
+        );
+        changes += Number(res.changes);
+      }
+    }
+  }
+
+  // Propagate explicit per-branch supersessions from sourceBranch into targetBranch
+  const sourceSupRows = db
+    .prepare('SELECT node_id, superseded_by FROM branch_superseded WHERE branch = ?')
+    .all(sourceBranch) as Array<Record<string, unknown>>;
+  for (const sr of sourceSupRows) {
+    const oldId = rowString(sr, 'node_id');
+    const newId = rowString(sr, 'superseded_by');
+    if (oldId && newId) {
+      markBranchSuperseded(db, targetBranch, oldId, newId);
+      // If targetBranch still has active_state pointing to oldId, archive it
+      const arch = db
+        .prepare("UPDATE active_state SET status = 'archived' WHERE branch = ? AND node_id = ? AND status = 'active'")
+        .run(targetBranch, oldId);
+      changes += Number(arch.changes);
+    }
+  }
+
+  return changes;
+}
+
+export function applyNodeActiveState(
+  db: DatabaseSync,
+  node: DagNode,
+  targetBranch = node.branch,
+  supersedesRef?: string
+): number {
   let changes = 0;
 
   if (
@@ -102,25 +270,26 @@ export function applyNodeActiveState(db: DatabaseSync, node: DagNode): number {
   ) {
     const stateKey =
       node.kind === 'goal'
-        ? `goal:${node.key ?? node.branch}`
+        ? `goal:${node.key ?? targetBranch}`
         : node.key
           ? `${node.kind}:${node.key}`
           : `${node.kind}:${node.id}`;
     const priority = defaultPriorityForNode(node.kind, node.content);
 
     const existing = db
-      .prepare('SELECT node_id, hlc_ts FROM active_state WHERE state_key = ?')
-      .get(stateKey) as Record<string, unknown> | undefined;
+      .prepare('SELECT node_id, hlc_ts FROM active_state WHERE branch = ? AND state_key = ?')
+      .get(targetBranch, stateKey) as Record<string, unknown> | undefined;
 
     if (!existing) {
       const res = db
         .prepare(
           `
-          INSERT INTO active_state (state_key, kind, content, priority, status, node_id, hlc_ts, updated_at_ms)
-          VALUES (?, ?, ?, ?, 'active', ?, ?, ?)
+          INSERT INTO active_state (branch, state_key, kind, content, priority, status, node_id, hlc_ts, updated_at_ms)
+          VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?)
         `
         )
         .run(
+          targetBranch,
           stateKey,
           node.kind,
           node.content,
@@ -133,13 +302,14 @@ export function applyNodeActiveState(db: DatabaseSync, node: DagNode): number {
     } else {
       const exHlc = rowString(existing, 'hlc_ts');
       const exId = rowString(existing, 'node_id');
-      if (compareHlcAndId(node.hlcTs, node.id, exHlc, exId) > 0) {
+      const cmp = compareHlcAndId(node.hlcTs, node.id, exHlc, exId);
+      if (cmp > 0) {
         const res = db
           .prepare(
             `
             UPDATE active_state
             SET kind = ?, content = ?, priority = ?, status = 'active', node_id = ?, hlc_ts = ?, updated_at_ms = ?
-            WHERE state_key = ?
+            WHERE branch = ? AND state_key = ?
           `
           )
           .run(
@@ -149,9 +319,13 @@ export function applyNodeActiveState(db: DatabaseSync, node: DagNode): number {
             node.id,
             node.hlcTs,
             node.createdAtMs,
+            targetBranch,
             stateKey
           );
         changes += Number(res.changes);
+        markBranchSuperseded(db, targetBranch, exId, node.id);
+      } else if (cmp < 0 && exId !== node.id) {
+        markBranchSuperseded(db, targetBranch, node.id, exId);
       }
     }
   } else if (node.kind === 'done') {
@@ -160,9 +334,9 @@ export function applyNodeActiveState(db: DatabaseSync, node: DagNode): number {
       const candidateKeyB = node.key;
       const rows = db
         .prepare(
-          'SELECT state_key, node_id, hlc_ts FROM active_state WHERE state_key = ? OR state_key = ?'
+          'SELECT state_key, node_id, hlc_ts FROM active_state WHERE branch = ? AND (state_key = ? OR state_key = ?)'
         )
-        .all(candidateKeyA, candidateKeyB) as Array<Record<string, unknown>>;
+        .all(targetBranch, candidateKeyA, candidateKeyB) as Array<Record<string, unknown>>;
 
       if (rows.length > 0) {
         for (const row of rows) {
@@ -175,10 +349,10 @@ export function applyNodeActiveState(db: DatabaseSync, node: DagNode): number {
                 `
                 UPDATE active_state
                 SET status = 'done', node_id = ?, hlc_ts = ?, updated_at_ms = ?
-                WHERE state_key = ?
+                WHERE branch = ? AND state_key = ?
               `
               )
-              .run(node.id, node.hlcTs, node.createdAtMs, sk);
+              .run(node.id, node.hlcTs, node.createdAtMs, targetBranch, sk);
             changes += Number(res.changes);
           }
         }
@@ -186,19 +360,19 @@ export function applyNodeActiveState(db: DatabaseSync, node: DagNode): number {
         const res = db
           .prepare(
             `
-            INSERT INTO active_state (state_key, kind, content, priority, status, node_id, hlc_ts, updated_at_ms)
-            VALUES (?, 'todo', ?, 60, 'done', ?, ?, ?)
+            INSERT INTO active_state (branch, state_key, kind, content, priority, status, node_id, hlc_ts, updated_at_ms)
+            VALUES (?, ?, 'todo', ?, 60, 'done', ?, ?, ?)
           `
           )
-          .run(candidateKeyA, node.content, node.id, node.hlcTs, node.createdAtMs);
+          .run(targetBranch, candidateKeyA, node.content, node.id, node.hlcTs, node.createdAtMs);
         changes += Number(res.changes);
       }
     } else {
       const rows = db
         .prepare(
-          "SELECT state_key, node_id, hlc_ts FROM active_state WHERE kind = 'todo' AND status = 'active' AND content = ?"
+          "SELECT state_key, node_id, hlc_ts FROM active_state WHERE branch = ? AND kind = 'todo' AND status = 'active' AND content = ?"
         )
-        .all(node.content) as Array<Record<string, unknown>>;
+        .all(targetBranch, node.content) as Array<Record<string, unknown>>;
 
       for (const row of rows) {
         const sk = rowString(row, 'state_key');
@@ -210,13 +384,79 @@ export function applyNodeActiveState(db: DatabaseSync, node: DagNode): number {
               `
               UPDATE active_state
               SET status = 'done', node_id = ?, hlc_ts = ?, updated_at_ms = ?
-              WHERE state_key = ?
+              WHERE branch = ? AND state_key = ?
             `
             )
-            .run(node.id, node.hlcTs, node.createdAtMs, sk);
+            .run(node.id, node.hlcTs, node.createdAtMs, targetBranch, sk);
           changes += Number(res.changes);
         }
       }
+    }
+  }
+
+  // Per-branch explicit supersession (--supersedes <id|prefix|key>) — NEVER mutates other branches!
+  if (supersedesRef && supersedesRef.trim().length > 0) {
+    const ref = supersedesRef.trim();
+    const targetIds = new Set<string>();
+
+    // Match nodes created on targetBranch by ID/prefix/key
+    const nodeMatches = db
+      .prepare(
+        `
+        SELECT id FROM dag_nodes
+        WHERE branch = ?
+          AND id != ?
+          AND (id = ? OR (length(?) >= 6 AND id LIKE ? || '%') OR key = ?)
+      `
+      )
+      .all(targetBranch, node.id, ref, ref, ref, ref) as Array<Record<string, unknown>>;
+    for (const r of nodeMatches) {
+      const id = rowString(r, 'id');
+      if (id) targetIds.add(id);
+    }
+
+    // Match active_state rows on targetBranch (including inherited rows from parent branches!)
+    const activeRows = db
+      .prepare(
+        `
+        SELECT state_key, node_id FROM active_state
+        WHERE branch = ?
+          AND node_id != ?
+          AND status = 'active'
+          AND (
+            state_key = ?
+            OR state_key IN ('goal:' || ?, 'rule:' || ?, 'todo:' || ?, 'deadend:' || ?, 'anchor:' || ?)
+            OR node_id = ?
+            OR (length(?) >= 6 AND node_id LIKE ? || '%')
+          )
+      `
+      )
+      .all(
+        targetBranch,
+        node.id,
+        ref,
+        ref,
+        ref,
+        ref,
+        ref,
+        ref,
+        ref,
+        ref,
+        ref
+      ) as Array<Record<string, unknown>>;
+
+    for (const ar of activeRows) {
+      const sk = rowString(ar, 'state_key');
+      const oldNodeId = rowString(ar, 'node_id');
+      if (oldNodeId) targetIds.add(oldNodeId);
+      const upd = db
+        .prepare("UPDATE active_state SET status = 'archived', updated_at_ms = ? WHERE branch = ? AND state_key = ?")
+        .run(node.createdAtMs, targetBranch, sk);
+      changes += Number(upd.changes);
+    }
+
+    for (const oldId of targetIds) {
+      markBranchSuperseded(db, targetBranch, oldId, node.id);
     }
   }
 
@@ -270,10 +510,11 @@ export class MemlockDag {
     if (candidateAncestorId === targetId) return true;
     const visited = new Set<string>([candidateAncestorId]);
     const queue: string[] = [candidateAncestorId];
+    let head = 0;
     const stmt = this.store.db.prepare('SELECT child_id FROM dag_edges WHERE parent_id = ?');
 
-    while (queue.length > 0) {
-      const cur = queue.shift()!;
+    while (head < queue.length) {
+      const cur = queue[head++]!;
       const rows = stmt.all(cur) as Array<Record<string, unknown>>;
       for (const row of rows) {
         const childId = rowString(row, 'child_id');
@@ -294,7 +535,10 @@ export class MemlockDag {
       const branch = input.branch ?? 'main';
       const tool = input.tool ?? 'cli';
       const key = input.key ?? null;
-      const metadata = input.metadata ?? {};
+      const metadata: Record<string, unknown> = { ...(input.metadata ?? {}) };
+      if (input.supersedes && input.supersedes.trim().length > 0) {
+        metadata.supersedes = input.supersedes.trim();
+      }
       const createdAtMs = input.createdAtMs ?? Date.now();
 
       let hlcTs: string;
@@ -336,6 +580,7 @@ export class MemlockDag {
         content: input.content,
         parents,
         hlcTs,
+        metadata,
       });
 
       if (parents.includes(id)) {
@@ -375,7 +620,15 @@ export class MemlockDag {
       const inserted = Number(insertRes.changes) > 0;
       const persistedRow = db
         .prepare(
-          'SELECT seq, id, kind, branch, tool, key, content, metadata_json, parents_json, hlc_ts, created_at_ms FROM dag_nodes WHERE id = ?'
+          `
+          SELECT
+            d.seq, d.id, d.kind, d.branch, d.tool, d.key, d.content,
+            d.metadata_json, d.parents_json, d.hlc_ts, d.created_at_ms,
+            bs.superseded_by AS effective_superseded_by
+          FROM dag_nodes d
+          LEFT JOIN branch_superseded bs ON bs.node_id = d.id AND bs.branch = d.branch
+          WHERE d.id = ?
+        `
         )
         .get(id) as Record<string, unknown> | undefined;
 
@@ -390,9 +643,7 @@ export class MemlockDag {
           edgeStmt.run(pid, id);
         }
 
-        db.prepare(
-          'INSERT INTO memories_fts (node_id, kind, branch, content, key_text) VALUES (?, ?, ?, ?, ?)'
-        ).run(id, node.kind, node.branch, node.content, node.key ?? '');
+        indexNodeInFts(db, node, this.store.isTrigramEnabled());
 
         db.prepare(
           `
@@ -404,7 +655,7 @@ export class MemlockDag {
         `
         ).run(branch, id, createdAtMs);
 
-        applyNodeActiveState(db, node);
+        applyNodeActiveState(db, node, branch, input.supersedes);
       }
 
       return node;
@@ -443,16 +694,27 @@ export class MemlockDag {
       }
     }
 
-    return this.append({
-      kind: 'event',
-      branch: newBranch,
-      tool,
-      parents: baseNode ? [baseNode.id] : [],
-      content: `Forked branch ${newBranch}${baseNode ? ` from ${baseNode.id.slice(0, 8)}` : ''}`,
-      metadata: {
-        forkedFrom: baseNode ? baseNode.id : null,
-        fromRef: fromRef ?? 'main',
-      },
+    return this.store.withWriteTx(() => {
+      if (baseNode) {
+        const ancestors = this.getAncestors(baseNode.id);
+        for (const anc of ancestors) {
+          const supersedesRef =
+            typeof anc.metadata.supersedes === 'string' ? anc.metadata.supersedes : undefined;
+          applyNodeActiveState(this.store.db, anc, newBranch, supersedesRef);
+        }
+      }
+
+      return this.append({
+        kind: 'event',
+        branch: newBranch,
+        tool,
+        parents: baseNode ? [baseNode.id] : [],
+        content: `Forked branch ${newBranch}${baseNode ? ` from ${baseNode.id.slice(0, 8)}` : ''}`,
+        metadata: {
+          forkedFrom: baseNode ? baseNode.id : null,
+          fromRef: fromRef ?? 'main',
+        },
+      });
     });
   }
 
@@ -472,19 +734,23 @@ export class MemlockDag {
     const parents =
       targetHead && targetHead !== sourceHead ? [targetHead, sourceHead] : [sourceHead];
 
-    return this.append({
-      kind: 'checkpoint',
-      branch: targetBranch,
-      tool,
-      parents,
-      key: `merge:${sourceBranch}->${targetBranch}`,
-      content: `Merge branch ${sourceBranch} into ${targetBranch}`,
-      metadata: {
-        sourceBranch,
-        sourceHead,
-        targetBranch,
-        targetHead,
-      },
+    return this.store.withWriteTx(() => {
+      replayBranchActiveStateMerge(this.store.db, sourceBranch, targetBranch);
+
+      return this.append({
+        kind: 'checkpoint',
+        branch: targetBranch,
+        tool,
+        parents,
+        key: `merge:${sourceBranch}->${targetBranch}`,
+        content: `Merge branch ${sourceBranch} into ${targetBranch}`,
+        metadata: {
+          sourceBranch,
+          sourceHead,
+          targetBranch,
+          targetHead,
+        },
+      });
     });
   }
 
@@ -513,7 +779,15 @@ export class MemlockDag {
     if (trimmed.length === 64) {
       const row = this.store.db
         .prepare(
-          'SELECT seq, id, kind, branch, tool, key, content, metadata_json, parents_json, hlc_ts, created_at_ms FROM dag_nodes WHERE id = ?'
+          `
+          SELECT
+            d.seq, d.id, d.kind, d.branch, d.tool, d.key, d.content,
+            d.metadata_json, d.parents_json, d.hlc_ts, d.created_at_ms,
+            bs.superseded_by AS effective_superseded_by
+          FROM dag_nodes d
+          LEFT JOIN branch_superseded bs ON bs.node_id = d.id AND bs.branch = d.branch
+          WHERE d.id = ?
+        `
         )
         .get(trimmed) as Record<string, unknown> | undefined;
       return row ? parseDagNodeRow(row) : null;
@@ -521,7 +795,16 @@ export class MemlockDag {
 
     const rows = this.store.db
       .prepare(
-        "SELECT seq, id, kind, branch, tool, key, content, metadata_json, parents_json, hlc_ts, created_at_ms FROM dag_nodes WHERE id LIKE ? || '%' LIMIT 2"
+        `
+        SELECT
+          d.seq, d.id, d.kind, d.branch, d.tool, d.key, d.content,
+          d.metadata_json, d.parents_json, d.hlc_ts, d.created_at_ms,
+          bs.superseded_by AS effective_superseded_by
+        FROM dag_nodes d
+        LEFT JOIN branch_superseded bs ON bs.node_id = d.id AND bs.branch = d.branch
+        WHERE d.id LIKE ? || '%'
+        LIMIT 2
+      `
       )
       .all(trimmed) as Array<Record<string, unknown>>;
 
@@ -547,18 +830,27 @@ export class MemlockDag {
   ): Map<string, DagNode> {
     const ancestors = new Map<string, DagNode>();
     const queue: string[] = includeSelf ? [rootNode.id] : [...rootNode.parents];
+    let head = 0;
     const seen = new Set<string>(includeSelf ? [] : [rootNode.id]);
 
     const getParentEdges = this.store.db.prepare(
       'SELECT parent_id FROM dag_edges WHERE child_id = ?'
     );
     const getNodeById = this.store.db.prepare(
-      'SELECT seq, id, kind, branch, tool, key, content, metadata_json, parents_json, hlc_ts, created_at_ms FROM dag_nodes WHERE id = ?'
+      `
+      SELECT
+        d.seq, d.id, d.kind, d.branch, d.tool, d.key, d.content,
+        d.metadata_json, d.parents_json, d.hlc_ts, d.created_at_ms,
+        bs.superseded_by AS effective_superseded_by
+      FROM dag_nodes d
+      LEFT JOIN branch_superseded bs ON bs.node_id = d.id AND bs.branch = d.branch
+      WHERE d.id = ?
+    `
     );
 
-    while (queue.length > 0) {
+    while (head < queue.length) {
       if (maxCount !== undefined && ancestors.size >= maxCount) break;
-      const curId = queue.shift()!;
+      const curId = queue[head++]!;
       if (seen.has(curId)) continue;
       seen.add(curId);
 
@@ -588,7 +880,6 @@ export class MemlockDag {
     const ancestorMap = this.collectAncestorMap(target, maxCount, true);
     if (ancestorMap.size === 0) return [];
 
-    // Kahn's topological sort over induced subgraph so children always come after parents
     const inDegree = new Map<string, number>();
     const childrenMap = new Map<string, string[]>();
 
@@ -606,24 +897,36 @@ export class MemlockDag {
       }
     }
 
+    const cmpNodes = (a: DagNode, b: DagNode): number =>
+      compareHlcAndId(a.hlcTs, a.id, b.hlcTs, b.id) || a.seq - b.seq;
+
     const ready: DagNode[] = [];
     for (const [nid, deg] of inDegree) {
       if (deg === 0) {
         ready.push(ancestorMap.get(nid)!);
       }
     }
-    ready.sort((a, b) => compareHlcAndId(a.hlcTs, a.id, b.hlcTs, b.id) || a.seq - b.seq);
+    ready.sort(cmpNodes);
 
     const ordered: DagNode[] = [];
-    while (ready.length > 0) {
-      const cur = ready.shift()!;
+    let head = 0;
+    while (head < ready.length) {
+      const cur = ready[head++]!;
       ordered.push(cur);
+      let added = false;
       for (const childId of childrenMap.get(cur.id) ?? []) {
         const nextDeg = (inDegree.get(childId) ?? 0) - 1;
         inDegree.set(childId, nextDeg);
         if (nextDeg === 0) {
           ready.push(ancestorMap.get(childId)!);
-          ready.sort((a, b) => compareHlcAndId(a.hlcTs, a.id, b.hlcTs, b.id) || a.seq - b.seq);
+          added = true;
+        }
+      }
+      if (added && head < ready.length - 1) {
+        const tail = ready.slice(head);
+        tail.sort(cmpNodes);
+        for (let i = 0; i < tail.length; i++) {
+          ready[head + i] = tail[i]!;
         }
       }
     }
@@ -684,10 +987,14 @@ export class MemlockDag {
       .prepare(
         `
         SELECT * FROM (
-          SELECT seq, id, kind, branch, tool, key, content, metadata_json, parents_json, hlc_ts, created_at_ms
-          FROM dag_nodes
-          WHERE (? IS NULL OR branch = ?)
-          ORDER BY seq DESC
+          SELECT
+            d.seq, d.id, d.kind, d.branch, d.tool, d.key, d.content,
+            d.metadata_json, d.parents_json, d.hlc_ts, d.created_at_ms,
+            bs.superseded_by AS effective_superseded_by
+          FROM dag_nodes d
+          LEFT JOIN branch_superseded bs ON bs.node_id = d.id AND bs.branch = d.branch
+          WHERE (? IS NULL OR d.branch = ?)
+          ORDER BY d.seq DESC
           LIMIT ?
         )
         ORDER BY seq ASC
@@ -703,41 +1010,62 @@ export class MemlockDag {
     const nodeRows = db
       .prepare('SELECT id, parents_json FROM dag_nodes')
       .all() as Array<Record<string, unknown>>;
-    const nodeIds = new Set<string>();
-    for (const row of nodeRows) {
-      nodeIds.add(rowString(row, 'id'));
+
+    const n = nodeRows.length;
+    const idToIdx = new Map<string, number>();
+    for (let i = 0; i < n; i++) {
+      idToIdx.set(rowString(nodeRows[i]!, 'id'), i);
     }
+
+    const inDegree = new Int32Array(n);
+    const childrenByIdx: Array<number[] | undefined> = new Array(n);
 
     const edgeRows = db
       .prepare('SELECT parent_id, child_id FROM dag_edges')
       .all() as Array<Record<string, unknown>>;
-    const edgeSet = new Set<string>();
-    const inDegree = new Map<string, number>();
-    const childrenMap = new Map<string, string[]>();
-
-    for (const id of nodeIds) {
-      inDegree.set(id, 0);
-      childrenMap.set(id, []);
-    }
 
     let missingEdges = 0;
-    for (const er of edgeRows) {
-      const p = rowString(er, 'parent_id');
-      const c = rowString(er, 'child_id');
-      edgeSet.add(`${p}=>${c}`);
-      if (!nodeIds.has(p) || !nodeIds.has(c)) {
+    for (let i = 0; i < edgeRows.length; i++) {
+      const er = edgeRows[i]!;
+      const pIdx = idToIdx.get(rowString(er, 'parent_id'));
+      const cIdx = idToIdx.get(rowString(er, 'child_id'));
+      if (pIdx === undefined || cIdx === undefined) {
         missingEdges += 1;
       } else {
-        inDegree.set(c, (inDegree.get(c) ?? 0) + 1);
-        childrenMap.get(p)!.push(c);
+        inDegree[cIdx] = inDegree[cIdx]! + 1;
+        const list = childrenByIdx[pIdx];
+        if (list) list.push(cIdx);
+        else childrenByIdx[pIdx] = [cIdx];
       }
     }
 
-    for (const row of nodeRows) {
-      const id = rowString(row, 'id');
+    for (let i = 0; i < n; i++) {
+      const rawParents = rowString(nodeRows[i]!, 'parents_json', '[]');
+      if (rawParents === '[]') continue;
+
+      if (
+        rawParents.length === 68 &&
+        rawParents.charCodeAt(0) === 91 &&
+        rawParents.charCodeAt(1) === 34 &&
+        rawParents.charCodeAt(66) === 34 &&
+        rawParents.charCodeAt(67) === 93
+      ) {
+        const pid = rawParents.slice(2, 66);
+        const pIdx = idToIdx.get(pid);
+        if (pIdx === undefined) {
+          missingEdges += 1;
+        } else {
+          const list = childrenByIdx[pIdx];
+          if (!list || !list.includes(i)) {
+            missingEdges += 1;
+          }
+        }
+        continue;
+      }
+
       let parents: string[] = [];
       try {
-        const parsed = JSON.parse(rowString(row, 'parents_json', '[]')) as unknown;
+        const parsed = JSON.parse(rawParents) as unknown;
         if (Array.isArray(parsed)) {
           parents = parsed.filter((p): p is string => typeof p === 'string');
         }
@@ -745,55 +1073,88 @@ export class MemlockDag {
         missingEdges += 1;
       }
       for (const pid of parents) {
-        if (!nodeIds.has(pid) || !edgeSet.has(`${pid}=>${id}`)) {
+        const pIdx = idToIdx.get(pid);
+        if (pIdx === undefined) {
           missingEdges += 1;
+        } else {
+          const list = childrenByIdx[pIdx];
+          if (!list || !list.includes(i)) {
+            missingEdges += 1;
+          }
         }
       }
     }
 
-    // Kahn's topological cycle detection
-    const queue: string[] = [];
-    for (const [id, deg] of inDegree) {
-      if (deg === 0) queue.push(id);
+    const queue = new Int32Array(n);
+    let tail = 0;
+    for (let i = 0; i < n; i++) {
+      if (inDegree[i] === 0) queue[tail++] = i;
     }
+    let head = 0;
     let visited = 0;
-    while (queue.length > 0) {
-      const cur = queue.shift()!;
+    while (head < tail) {
+      const cur = queue[head++]!;
       visited += 1;
-      for (const child of childrenMap.get(cur) ?? []) {
-        const nextDeg = (inDegree.get(child) ?? 0) - 1;
-        inDegree.set(child, nextDeg);
-        if (nextDeg === 0) queue.push(child);
+      const children = childrenByIdx[cur];
+      if (children) {
+        for (let k = 0; k < children.length; k++) {
+          const child = children[k]!;
+          const nextDeg = inDegree[child]! - 1;
+          inDegree[child] = nextDeg;
+          if (nextDeg === 0) queue[tail++] = child;
+        }
       }
     }
-    const cycleDetected = visited < nodeIds.size;
+    const cycleDetected = visited < n;
 
     const headRows = db.prepare('SELECT head_id FROM branch_heads').all() as Array<
       Record<string, unknown>
     >;
     let brokenBranchHeads = 0;
     for (const hr of headRows) {
-      if (!nodeIds.has(rowString(hr, 'head_id'))) {
+      if (!idToIdx.has(rowString(hr, 'head_id'))) {
         brokenBranchHeads += 1;
       }
     }
 
-    const ftsDriftRow = db
-      .prepare(
-        `
-        SELECT
-          (SELECT COUNT(*) FROM dag_nodes d WHERE NOT EXISTS (SELECT 1 FROM memories_fts f WHERE f.node_id = d.id))
-          +
-          (SELECT COUNT(*) FROM memories_fts f WHERE NOT EXISTS (SELECT 1 FROM dag_nodes d WHERE d.id = f.node_id))
-          AS drift
-      `
-      )
-      .get() as Record<string, unknown> | undefined;
-    const ftsDriftCount = ftsDriftRow ? rowNumber(ftsDriftRow, 'drift') : 0;
+    let ftsDriftCount = 0;
+    const ftsRows = db.prepare('SELECT node_id FROM memories_fts').all() as Array<
+      Record<string, unknown>
+    >;
+    const ftsSeen = new Uint8Array(n);
+    let ftsMatched = 0;
+    for (let i = 0; i < ftsRows.length; i++) {
+      const idx = idToIdx.get(rowString(ftsRows[i]!, 'node_id'));
+      if (idx === undefined || ftsSeen[idx] === 1) {
+        ftsDriftCount += 1;
+      } else {
+        ftsSeen[idx] = 1;
+        ftsMatched += 1;
+      }
+    }
+    ftsDriftCount += n - ftsMatched;
+
+    if (this.store.isTrigramEnabled()) {
+      const triRows = db.prepare('SELECT node_id FROM memories_trigram').all() as Array<
+        Record<string, unknown>
+      >;
+      const triSeen = new Uint8Array(n);
+      let triMatched = 0;
+      for (let i = 0; i < triRows.length; i++) {
+        const idx = idToIdx.get(rowString(triRows[i]!, 'node_id'));
+        if (idx === undefined || triSeen[idx] === 1) {
+          ftsDriftCount += 1;
+        } else {
+          triSeen[idx] = 1;
+          triMatched += 1;
+        }
+      }
+      ftsDriftCount += n - triMatched;
+    }
 
     return {
       ok: !cycleDetected && missingEdges === 0 && brokenBranchHeads === 0 && ftsDriftCount === 0,
-      nodeCount: nodeIds.size,
+      nodeCount: n,
       cycleDetected,
       missingEdges,
       brokenBranchHeads,

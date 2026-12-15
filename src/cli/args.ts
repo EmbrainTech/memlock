@@ -10,12 +10,19 @@ const BOOLEAN_FLAGS = new Set([
   'json',
   'markdown',
   'scrub',
+  'no-scrub',
   'help',
   'h',
   'version',
   'v',
   'include-archived',
+  'include-superseded',
+  'include-assistant',
   'no-checksum',
+  'import',
+  'no-git',
+  'no-docs',
+  'skip-scale',
 ]);
 
 const VALUE_FLAGS = new Set([
@@ -37,6 +44,12 @@ const VALUE_FLAGS = new Set([
   'seed',
   'tokens',
   'interval',
+  'supersedes',
+  'transcript',
+  'format',
+  'status',
+  'input',
+  'bin',
 ]);
 
 export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {

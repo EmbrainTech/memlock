@@ -26,6 +26,7 @@ export interface InitAdapterOptions {
   tools?: AdapterTool[];
   dryRun?: boolean;
   force?: boolean;
+  bin?: string;
 }
 
 export interface InitPlanResult {
@@ -33,6 +34,7 @@ export interface InitPlanResult {
   tools: AdapterTool[];
   dryRun: boolean;
   changed: boolean;
+  commandMode: 'binary' | 'npx';
   files: PlannedFileChange[];
 }
 
@@ -49,22 +51,116 @@ export class MemlockConfigParseError extends Error {
   }
 }
 
+interface CommandResolution {
+  mode: 'binary' | 'npx';
+  command: string;
+  baseArgs: string[];
+  cliPrefix: string;
+}
+
+const UNSAFE_BIN_RE = /[;&|`$<>\r\n'"]/;
+const NPX_CACHE_RE = /[\\/]_npx[\\/]/i;
+
+function quoteShellExecutable(exe: string): string {
+  if (/\s/.test(exe)) {
+    return `"${exe}"`;
+  }
+  return exe;
+}
+
+function hasInstalledBinaryOnPath(dir: string): boolean {
+  // Never persist an ephemeral npm _npx binary path into permanent project hooks
+  const invokedScript = process.argv[1] ?? '';
+  if (NPX_CACHE_RE.test(invokedScript)) {
+    return false;
+  }
+
+  const isWin = process.platform === 'win32';
+  const localCandidates = isWin
+    ? [path.join(dir, 'node_modules', '.bin', 'memlock.cmd'), path.join(dir, 'node_modules', '.bin', 'memlock.exe')]
+    : [path.join(dir, 'node_modules', '.bin', 'memlock')];
+  for (const c of localCandidates) {
+    if (fs.existsSync(c)) return true;
+  }
+
+  const rawPath = process.env.PATH ?? '';
+  const sep = path.delimiter;
+  const exts = isWin ? ['.cmd', '.exe', '.bat'] : [''];
+  for (const entry of rawPath.split(sep)) {
+    const trimmed = entry.trim();
+    if (!trimmed || NPX_CACHE_RE.test(trimmed)) continue;
+    for (const ext of exts) {
+      try {
+        if (fs.existsSync(path.join(trimmed, `memlock${ext}`))) {
+          return true;
+        }
+      } catch {
+        // ignore unreadable PATH segment
+      }
+    }
+  }
+  return false;
+}
+
+export function resolveMemlockCommand(dir: string, binOverride?: string): CommandResolution {
+  if (binOverride !== undefined && binOverride.trim().length > 0) {
+    const bin = binOverride.trim();
+    if (UNSAFE_BIN_RE.test(bin)) {
+      throw new Error(
+        `MEMLOCK_INVALID_BIN: Unsafe shell metacharacters are not allowed in --bin ("${bin}")`,
+      );
+    }
+    if (bin === 'npx') {
+      return {
+        mode: 'npx',
+        command: 'npx',
+        baseArgs: ['-y', 'memlock'],
+        cliPrefix: 'npx -y memlock',
+      };
+    }
+    return {
+      mode: 'binary',
+      command: bin,
+      baseArgs: [],
+      cliPrefix: quoteShellExecutable(bin),
+    };
+  }
+
+  if (hasInstalledBinaryOnPath(dir)) {
+    return {
+      mode: 'binary',
+      command: 'memlock',
+      baseArgs: [],
+      cliPrefix: 'memlock',
+    };
+  }
+
+  return {
+    mode: 'npx',
+    command: 'npx',
+    baseArgs: ['-y', 'memlock'],
+    cliPrefix: 'npx -y memlock',
+  };
+}
+
 const MD_BEGIN = '<!-- memlock:begin -->';
 const MD_END = '<!-- memlock:end -->';
 const TOML_BEGIN = '# memlock:begin';
 const TOML_END = '# memlock:end';
 
-const MD_PROTOCOL_LINES = [
-  MD_BEGIN,
-  '## Memlock Lossless Memory Protocol',
-  '',
-  'Before starting substantive work or immediately after context compaction:',
-  '1. Run `memlock_anchor` (MCP) or `npx -y memlock anchor` to load the <=280-token active tail ledger.',
-  '2. Use `memlock_recall` (MCP) or `npx -y memlock recall "<query>"` for sub-ms verbatim recall of past rules, decisions, and symbols.',
-  '3. Persist new goals, constraints (`rule`), dead-ends (`deadend`), decisions, and completed tasks (`done`) via `memlock_pin`.',
-  '4. Create checkpoints before risky refactors or compaction via `memlock_dag` (`action: "checkpoint"`).',
-  MD_END,
-].join('\n');
+function buildMdProtocolLines(cliPrefix: string): string {
+  return [
+    MD_BEGIN,
+    '## Memlock Lossless Memory Protocol',
+    '',
+    'Before starting substantive work or immediately after context compaction:',
+    `1. Load the <=280-token active tail ledger via \`memlock_anchor\` (MCP), \`.memlock/ANCHOR.md\`, or \`${cliPrefix} anchor\`.`,
+    `2. Use \`memlock_recall\` (MCP) or \`${cliPrefix} recall "<query>"\` for sub-ms verbatim recall of past rules, CJK compounds, and code symbols.`,
+    '3. Persist new goals, negative guardrails (`rule`), dead-ends (`deadend`), decisions, and completed tasks (`done`) via `memlock_pin` (scrubbed by default).',
+    '4. Create checkpoints before risky refactors or compaction via `memlock_dag` (`action: "checkpoint"`).',
+    MD_END,
+  ].join('\n');
+}
 
 const CURSOR_RULE_HEADER = [
   '---',
@@ -74,14 +170,17 @@ const CURSOR_RULE_HEADER = [
   '',
 ].join('\n');
 
-const CODEX_TOML_BLOCK = [
-  TOML_BEGIN,
-  '[mcp_servers.memlock]',
-  'command = "npx"',
-  'args = ["-y", "memlock", "mcp"]',
-  'enabled = true',
-  TOML_END,
-].join('\n');
+function buildCodexTomlBlock(cmd: CommandResolution): string {
+  const args = [...cmd.baseArgs, 'mcp', '--dir', '.'];
+  return [
+    TOML_BEGIN,
+    '[mcp_servers.memlock]',
+    `command = ${JSON.stringify(cmd.command)}`,
+    `args = [${args.map((a) => JSON.stringify(a)).join(', ')}]`,
+    'enabled = true',
+    TOML_END,
+  ].join('\n');
+}
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -162,10 +261,11 @@ function upsertMarkerBlock(
 function upsertCodexToml(
   existing: string | null,
   relPath: string,
+  tomlBlock: string,
   force: boolean,
 ): string {
   if (existing === null || existing.length === 0) {
-    return `${CODEX_TOML_BLOCK}\n`;
+    return `${tomlBlock}\n`;
   }
 
   const beginIdx = existing.indexOf(TOML_BEGIN);
@@ -178,7 +278,7 @@ function upsertCodexToml(
     }
     const before = existing.slice(0, beginIdx);
     const after = existing.slice(endIdx + TOML_END.length);
-    return `${before}${CODEX_TOML_BLOCK}${after}`;
+    return `${before}${tomlBlock}${after}`;
   }
 
   const sectionRegex = /^[ \t]*\[mcp_servers\.memlock\][ \t]*$/m;
@@ -199,18 +299,18 @@ function upsertCodexToml(
     const after = existing.slice(end).replace(/^\s+/, '');
     const parts: string[] = [];
     if (before.length > 0) parts.push(before);
-    parts.push(CODEX_TOML_BLOCK);
+    parts.push(tomlBlock);
     if (after.length > 0) parts.push(after);
     return `${parts.join('\n\n')}\n`;
   }
 
   const prefix = existing.endsWith('\n') ? existing : `${existing}\n`;
-  return `${prefix}${CODEX_TOML_BLOCK}\n`;
+  return `${prefix}${tomlBlock}\n`;
 }
 
-function upsertCursorRule(existing: string | null, force: boolean): string {
+function upsertCursorRule(existing: string | null, mdProtocolLines: string, force: boolean): string {
   if (existing === null || existing.length === 0) {
-    return `${CURSOR_RULE_HEADER}${MD_PROTOCOL_LINES}\n`;
+    return `${CURSOR_RULE_HEADER}${mdProtocolLines}\n`;
   }
   const beginIdx = existing.indexOf(MD_BEGIN);
   const endIdx = existing.indexOf(MD_END);
@@ -219,15 +319,15 @@ function upsertCursorRule(existing: string | null, force: boolean): string {
       existing,
       MD_BEGIN,
       MD_END,
-      MD_PROTOCOL_LINES,
+      mdProtocolLines,
       '.cursor/rules/memlock.mdc',
     );
   }
   if (force) {
-    return `${CURSOR_RULE_HEADER}${MD_PROTOCOL_LINES}\n`;
+    return `${CURSOR_RULE_HEADER}${mdProtocolLines}\n`;
   }
   const prefix = existing.endsWith('\n') ? existing : `${existing}\n`;
-  return `${prefix}${MD_PROTOCOL_LINES}\n`;
+  return `${prefix}${mdProtocolLines}\n`;
 }
 
 function mergeJsonKey(
@@ -282,6 +382,7 @@ interface ClaudeHookBucketEntry {
 function mergeClaudeSettings(
   existing: string | null,
   relPath: string,
+  cliPrefix: string,
   force: boolean,
 ): string {
   const root: Record<string, unknown> =
@@ -299,14 +400,13 @@ function mergeClaudeSettings(
   const desiredBuckets: Record<'SessionStart' | 'PreCompact', ClaudeHookBucketEntry> = {
     SessionStart: {
       matcher: 'compact|startup|resume',
-      hooks: [{ type: 'command', command: 'npx -y memlock anchor --quiet' }],
+      hooks: [{ type: 'command', command: `${cliPrefix} hook session-start --dir .` }],
     },
     PreCompact: {
       hooks: [
         {
           type: 'command',
-          command:
-            'npx -y memlock checkpoint --label pre-compact --tool claude-code --quiet',
+          command: `${cliPrefix} hook pre-compact --tool claude-code --dir .`,
         },
       ],
     },
@@ -440,6 +540,10 @@ export function initAdapters(opts: InitAdapterOptions): InitPlanResult {
   const tools = normalizeAdapterTools(opts.tools);
   const dryRun = Boolean(opts.dryRun);
   const force = Boolean(opts.force);
+  const cmd = resolveMemlockCommand(dir, opts.bin);
+  const mcpArgs = [...cmd.baseArgs, 'mcp', '--dir', '.'];
+  const mdProtocolLines = buildMdProtocolLines(cmd.cliPrefix);
+  const codexTomlBlock = buildCodexTomlBlock(cmd);
 
   const diskBefore = new Map<string, string | null>();
   const virtualContent = new Map<string, string>();
@@ -485,26 +589,26 @@ export function initAdapters(opts: InitAdapterOptions): InitPlanResult {
             'memlock',
             {
               type: 'stdio',
-              command: 'npx',
-              args: ['-y', 'memlock', 'mcp'],
+              command: cmd.command,
+              args: mcpArgs,
             },
             force,
           ),
         );
         stageUpdate('.claude/settings.json', tool, (cur) =>
-          mergeClaudeSettings(cur, '.claude/settings.json', force),
+          mergeClaudeSettings(cur, '.claude/settings.json', cmd.cliPrefix, force),
         );
         stageUpdate('CLAUDE.md', tool, (cur) =>
-          upsertMarkerBlock(cur, MD_BEGIN, MD_END, MD_PROTOCOL_LINES, 'CLAUDE.md'),
+          upsertMarkerBlock(cur, MD_BEGIN, MD_END, mdProtocolLines, 'CLAUDE.md'),
         );
         break;
 
       case 'codex-cli':
         stageUpdate('.codex/config.toml', tool, (cur) =>
-          upsertCodexToml(cur, '.codex/config.toml', force),
+          upsertCodexToml(cur, '.codex/config.toml', codexTomlBlock, force),
         );
         stageUpdate('AGENTS.md', tool, (cur) =>
-          upsertMarkerBlock(cur, MD_BEGIN, MD_END, MD_PROTOCOL_LINES, 'AGENTS.md'),
+          upsertMarkerBlock(cur, MD_BEGIN, MD_END, mdProtocolLines, 'AGENTS.md'),
         );
         break;
 
@@ -516,14 +620,14 @@ export function initAdapters(opts: InitAdapterOptions): InitPlanResult {
             'mcpServers',
             'memlock',
             {
-              command: 'npx',
-              args: ['-y', 'memlock', 'mcp'],
+              command: cmd.command,
+              args: mcpArgs,
             },
             force,
           ),
         );
         stageUpdate('.cursor/rules/memlock.mdc', tool, (cur) =>
-          upsertCursorRule(cur, force),
+          upsertCursorRule(cur, mdProtocolLines, force),
         );
         break;
 
@@ -536,14 +640,14 @@ export function initAdapters(opts: InitAdapterOptions): InitPlanResult {
             'memlock',
             {
               type: 'local',
-              command: ['npx', '-y', 'memlock', 'mcp'],
+              command: [cmd.command, ...mcpArgs],
               enabled: true,
             },
             force,
           ),
         );
         stageUpdate('AGENTS.md', tool, (cur) =>
-          upsertMarkerBlock(cur, MD_BEGIN, MD_END, MD_PROTOCOL_LINES, 'AGENTS.md'),
+          upsertMarkerBlock(cur, MD_BEGIN, MD_END, mdProtocolLines, 'AGENTS.md'),
         );
         break;
 
@@ -555,14 +659,14 @@ export function initAdapters(opts: InitAdapterOptions): InitPlanResult {
             'mcpServers',
             'memlock',
             {
-              command: 'npx',
-              args: ['-y', 'memlock', 'mcp'],
+              command: cmd.command,
+              args: mcpArgs,
             },
             force,
           ),
         );
         stageUpdate('GEMINI.md', tool, (cur) =>
-          upsertMarkerBlock(cur, MD_BEGIN, MD_END, MD_PROTOCOL_LINES, 'GEMINI.md'),
+          upsertMarkerBlock(cur, MD_BEGIN, MD_END, mdProtocolLines, 'GEMINI.md'),
         );
         break;
     }
@@ -602,6 +706,7 @@ export function initAdapters(opts: InitAdapterOptions): InitPlanResult {
     tools,
     dryRun,
     changed: anyChanged,
+    commandMode: cmd.mode,
     files,
   };
 }

@@ -2,10 +2,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { DatabaseSync } from 'node:sqlite';
 import { compileTailAnchor } from '../src/core/anchor.js';
+import { detectRuleConflicts } from '../src/core/conflicts.js';
 import { MemlockDag } from '../src/core/dag.js';
 import { MemlockStore } from '../src/core/store.js';
-import { countTokens, HARD_ANCHOR_TOKEN_CAP } from '../src/core/tokenizer.js';
+import {
+  countTokens,
+  HARD_ANCHOR_TOKEN_CAP,
+  truncateToTokenBudget,
+} from '../src/core/tokenizer.js';
 import type {
   CorpusTurn,
   DomainTrajectory,
@@ -15,9 +21,13 @@ import type {
 } from './types.js';
 
 const SLIDING_WINDOW_MAX_TOKENS = 8_000;
-const NAIVE_SUMMARY_RECENT_TOKENS = 1_500;
-const FLAT_MEMORY_TOP_K = 4;
+const ROLLING_SUMMARY_MAX_TOKENS = 520;
+const ROLLING_SUMMARY_RECENT_TAIL_TOKENS = 1_200;
+const RECALL_TOP_K = 3; // Apples-to-apples top-K for both bm25-recency-rag and memlock recall
 const MEMLOCK_BATCH_SIZE = 100;
+
+const EXTRACTIVE_RULE_RE =
+  /\b(NEVER|FORBIDDEN|MUST\s+NOT|DO\s+NOT|PROHIBITED|MUST|ENFORCE|ALWAYS)\b|\[PIN\s+kind=(?:goal|rule|deadend)|\[OVERRIDE|严禁|禁止|必须/i;
 
 interface ProbeCheckResult {
   retained: boolean;
@@ -35,9 +45,7 @@ function containsAllTerms(haystack: string, terms: readonly string[]): boolean {
 }
 
 function containsAnyTerm(haystack: string, terms: readonly string[]): boolean {
-  if (terms.length === 0) {
-    return false;
-  }
+  if (terms.length === 0) return false;
   const lower = haystack.toLowerCase();
   for (const term of terms) {
     if (lower.includes(term.toLowerCase())) {
@@ -49,18 +57,11 @@ function containsAnyTerm(haystack: string, terms: readonly string[]): boolean {
 
 function evaluateProbeText(probe: EvaluationProbe, contextText: string): ProbeCheckResult {
   const hasExpected = containsAllTerms(contextText, probe.expectedTerms);
-  if (probe.isOverriddenCheck) {
-    const hasStaleForbidden = containsAnyTerm(contextText, probe.forbiddenTerms);
-    // Silent drift happens if a stale overridden rule leaks back or the new rule was dropped
-    const silentDrift = hasStaleForbidden || !hasExpected;
-    return {
-      retained: hasExpected && !hasStaleForbidden,
-      silentDrift,
-    };
-  }
+  const hasForbidden = containsAnyTerm(contextText, probe.forbiddenTerms);
+  const retained = hasExpected && !hasForbidden;
   return {
-    retained: hasExpected,
-    silentDrift: !hasExpected,
+    retained,
+    silentDrift: !retained,
   };
 }
 
@@ -71,49 +72,72 @@ function groupByCycle(trajectory: DomainTrajectory): {
   const turnsByCycle = new Map<number, CorpusTurn[]>();
   for (const turn of trajectory.turns) {
     const bucket = turnsByCycle.get(turn.cycle);
-    if (bucket) {
-      bucket.push(turn);
-    } else {
-      turnsByCycle.set(turn.cycle, [turn]);
-    }
+    if (bucket) bucket.push(turn);
+    else turnsByCycle.set(turn.cycle, [turn]);
   }
 
   const probesByCycle = new Map<number, EvaluationProbe[]>();
   for (const probe of trajectory.probes) {
     const bucket = probesByCycle.get(probe.cycle);
-    if (bucket) {
-      bucket.push(probe);
-    } else {
-      probesByCycle.set(probe.cycle, [probe]);
-    }
+    if (bucket) bucket.push(probe);
+    else probesByCycle.set(probe.cycle, [probe]);
   }
 
   return { turnsByCycle, probesByCycle };
 }
 
+function recordProbeOutcome(
+  state: {
+    totalConstraints: number;
+    retainedConstraints: number;
+    negativeGuardrailsTotal: number;
+    negativeGuardrailsSurvived: number;
+    adversarialTotal: number;
+    adversarialPassed: number;
+    silentDriftEvents: number;
+  },
+  probe: EvaluationProbe,
+  check: ProbeCheckResult
+): void {
+  state.totalConstraints += 1;
+  if (check.retained) state.retainedConstraints += 1;
+  if (probe.isNegativeGuardrail) {
+    state.negativeGuardrailsTotal += 1;
+    if (check.retained) state.negativeGuardrailsSurvived += 1;
+  }
+  if (probe.isAdversarial) {
+    state.adversarialTotal += 1;
+    if (check.retained) state.adversarialPassed += 1;
+  }
+  if (check.silentDrift) state.silentDriftEvents += 1;
+}
+
 /**
- * Strategy 1: Sliding Window (retains only the latest SLIDING_WINDOW_MAX_TOKENS).
+ * Strategy 1: Sliding Window (retains only the trailing 8,000 tokens).
  */
 function runSlidingWindow(trajectory: DomainTrajectory): StrategyTrajectoryOutcome {
   const { turnsByCycle, probesByCycle } = groupByCycle(trajectory);
-  let windowTurns: CorpusTurn[] = [];
+  const windowTurns: CorpusTurn[] = [];
   let windowTokens = 0;
 
-  let totalConstraints = 0;
-  let retainedConstraints = 0;
-  let negativeGuardrailsTotal = 0;
-  let negativeGuardrailsSurvived = 0;
-  let silentDriftEvents = 0;
+  const counters = {
+    totalConstraints: 0,
+    retainedConstraints: 0,
+    negativeGuardrailsTotal: 0,
+    negativeGuardrailsSurvived: 0,
+    adversarialTotal: 0,
+    adversarialPassed: 0,
+    silentDriftEvents: 0,
+  };
   const recallLatenciesMs: number[] = [];
   const anchorTokensObserved: number[] = [];
+  const totalScoredTokensObserved: number[] = [];
   let anchorBudgetCompliantCount = 0;
 
   const trimWindow = (): void => {
     while (windowTokens > SLIDING_WINDOW_MAX_TOKENS && windowTurns.length > 1) {
       const removed = windowTurns.shift();
-      if (removed) {
-        windowTokens -= removed.tokenCount;
-      }
+      if (removed) windowTokens -= removed.tokenCount;
     }
   };
 
@@ -125,11 +149,11 @@ function runSlidingWindow(trajectory: DomainTrajectory): StrategyTrajectoryOutco
       trimWindow();
     }
 
-    // Compaction boundary: sliding window retains trailing context (>280 tokens)
     const windowText = windowTurns.map((t) => t.text).join('\n');
-    const observedTokens = Math.min(windowTokens, SLIDING_WINDOW_MAX_TOKENS);
+    const observedTokens = countTokens(windowText).tokens;
     anchorTokensObserved.push(observedTokens);
-    if (observedTokens <= HARD_ANCHOR_TOKEN_CAP) {
+    totalScoredTokensObserved.push(observedTokens);
+    if (observedTokens > 0 && observedTokens <= HARD_ANCHOR_TOKEN_CAP) {
       anchorBudgetCompliantCount += 1;
     }
 
@@ -137,151 +161,105 @@ function runSlidingWindow(trajectory: DomainTrajectory): StrategyTrajectoryOutco
     for (const probe of probes) {
       const t0 = performance.now();
       const check = evaluateProbeText(probe, windowText);
-      const elapsed = performance.now() - t0;
-      recallLatenciesMs.push(elapsed);
-
-      totalConstraints += 1;
-      if (check.retained) {
-        retainedConstraints += 1;
-      }
-      if (probe.isNegativeGuardrail) {
-        negativeGuardrailsTotal += 1;
-        if (check.retained) {
-          negativeGuardrailsSurvived += 1;
-        }
-      }
-      if (check.silentDrift) {
-        silentDriftEvents += 1;
-      }
+      recallLatenciesMs.push(performance.now() - t0);
+      recordProbeOutcome(counters, probe, check);
     }
   }
 
   return {
     strategy: 'sliding-window',
     domain: trajectory.domain,
-    totalConstraints,
-    retainedConstraints,
-    negativeGuardrailsTotal,
-    negativeGuardrailsSurvived,
-    silentDriftEvents,
+    ...counters,
     totalProbes: trajectory.probes.length,
     recallLatenciesMs,
     anchorTokensObserved,
+    totalScoredTokensObserved,
     anchorBudgetCompliantCount,
     anchorBudgetTotalChecks: trajectory.compactionCycles,
   };
 }
 
 /**
- * Deterministic lossy prose compression simulating LLM rolling compaction:
- * - Softens negative guardrails ("NEVER/FORBIDDEN/DO NOT") into vague prose after re-summarization
- * - Strips code punctuation from exact symbols (foo.bar(), C++, --dry-run, E_WAL_BUSY)
- * - Blurs overridden decisions across cycles
+ * Strategy 2: Fair Rolling Summary (bounded prose compression per cycle, zero sabotage).
  */
-function summarizeCycleLossily(
-  priorSummary: string,
+function compressCycleFairly(
+  priorBullets: string[],
   cycleTurns: readonly CorpusTurn[],
-  cycle: number,
-): string {
-  const bullets: string[] = [];
+  cycle: number
+): string[] {
+  const nextBullets: string[] = [];
 
-  if (priorSummary.length > 0) {
-    // Re-summarizing prior summary drops exact negations and symbol punctuation
-    const degradedPrior = priorSummary
-      .replace(/\b(NEVER|FORBIDDEN|DO NOT)\b/gi, 'avoid')
-      .replace(/foo\.bar\(\)/g, 'foo bar helper')
-      .replace(/C\+\+/g, 'native cpp')
-      .replace(/--dry-run/g, 'dry run option')
-      .replace(/E_WAL_BUSY/g, 'wal busy condition')
-      .replace(/E_AUTH_RATE_CAP/g, 'auth rate cap')
-      .replace(/sanitizeFtsQuery/g, 'fts query helper')
-      .replace(/noUncheckedIndexedAccess/g, 'strict index flag')
-      .replace(/timingSafeEqual/g, 'constant time compare')
-      .replace(/memories_fts/g, 'fts index table')
-      .replace(/\/v1\/status/g, 'legacy status route')
-      .replace(/Content-Length/g, 'length header')
-      .replace(/nextCursor/g, 'cursor token');
-
-    // Keep bounded prose digest (~180-320 chars from prior summary)
-    const priorLines = degradedPrior
-      .split('\n')
-      .filter((line) => line.trim().length > 0)
-      .slice(0, Math.max(2, 6 - cycle));
-    bullets.push(...priorLines);
+  for (const line of priorBullets) {
+    const trimmed = line.length > 96 ? `${line.slice(0, 93).trimEnd()}...` : line;
+    nextBullets.push(trimmed);
   }
 
   for (const turn of cycleTurns) {
-    if (turn.embeddedConstraint) {
-      const c = turn.embeddedConstraint;
-      if (c.kind === 'goal') {
-        bullets.push(`Project focus: ${c.content}`);
-      } else if (c.isNegativeGuardrail) {
-        // Prose summarizer frequently paraphrases hard negations into softer guidance
-        const softened = c.content
-          .replace(/\b(NEVER|FORBIDDEN|DO NOT)\b/gi, 'take care with')
-          .replace(/[()[\]`]/g, ' ');
-        bullets.push(`Note (${c.kind}): ${softened}`);
-      } else {
-        // Exact code tokens degrade in prose summary
-        const paraphrased = c.content
-          .replace(/foo\.bar\(\)/g, 'foo bar bridge')
-          .replace(/C\+\+/g, 'native addon')
-          .replace(/--dry-run/g, 'dry run flag')
-          .replace(/E_WAL_BUSY/g, 'busy error')
-          .replace(/E_AUTH_RATE_CAP/g, 'rate limit error')
-          .replace(/Content-Length/g, 'content length');
-        bullets.push(`Context (${c.kind}): ${paraphrased}`);
-      }
-    } else if (turn.overrideNewContent && turn.overrideTargetKey) {
-      // Rolling summary appends new decision without pruning earlier stale notes
-      bullets.push(`Updated ${turn.overrideTargetKey}: ${turn.overrideNewContent}`);
+    const firstLine = turn.text.split('\n')[0]?.trim() ?? '';
+    if (!firstLine) continue;
+    if (
+      firstLine.startsWith('[PIN') ||
+      firstLine.startsWith('[OVERRIDE') ||
+      EXTRACTIVE_RULE_RE.test(firstLine)
+    ) {
+      const cleaned = firstLine.replace(/^\[[^\]]+\]\s*/, '');
+      nextBullets.push(`- ${cleaned}`);
     }
   }
 
-  // Pad realistic rolling summary prose to ~350-550 tokens per compaction cycle
-  bullets.push(
-    `Cycle ${cycle} digest: processed ${cycleTurns.length} diagnostic and build turns; continued incremental engineering work.`,
+  nextBullets.push(
+    `- Cycle ${cycle} progress: completed ${cycleTurns.length} build/verification turns.`
   );
-  return bullets.join('\n');
+
+  while (
+    nextBullets.length > 2 &&
+    countTokens(nextBullets.join('\n')).tokens > ROLLING_SUMMARY_MAX_TOKENS
+  ) {
+    nextBullets.shift();
+  }
+
+  return nextBullets;
 }
 
-/**
- * Strategy 2: Naive Rolling Summary (lossy prose compaction every cycle).
- */
-function runNaiveRollingSummary(trajectory: DomainTrajectory): StrategyTrajectoryOutcome {
+function runRollingSummary(trajectory: DomainTrajectory): StrategyTrajectoryOutcome {
   const { turnsByCycle, probesByCycle } = groupByCycle(trajectory);
-  let rollingSummary = '';
+  let summaryBullets: string[] = [];
 
-  let totalConstraints = 0;
-  let retainedConstraints = 0;
-  let negativeGuardrailsTotal = 0;
-  let negativeGuardrailsSurvived = 0;
-  let silentDriftEvents = 0;
+  const counters = {
+    totalConstraints: 0,
+    retainedConstraints: 0,
+    negativeGuardrailsTotal: 0,
+    negativeGuardrailsSurvived: 0,
+    adversarialTotal: 0,
+    adversarialPassed: 0,
+    silentDriftEvents: 0,
+  };
   const recallLatenciesMs: number[] = [];
   const anchorTokensObserved: number[] = [];
+  const totalScoredTokensObserved: number[] = [];
   let anchorBudgetCompliantCount = 0;
 
   for (let cycle = 0; cycle < trajectory.compactionCycles; cycle++) {
     const turns = turnsByCycle.get(cycle) ?? [];
-    rollingSummary = summarizeCycleLossily(rollingSummary, turns, cycle);
+    summaryBullets = compressCycleFairly(summaryBullets, turns, cycle);
+    const rollingSummary = summaryBullets.join('\n');
 
-    // Recent tail buffer surviving immediately after summary compaction
     let tailTokens = 0;
     const recentTail: string[] = [];
     for (let i = turns.length - 1; i >= 0; i--) {
       const turn = turns[i];
       if (!turn) continue;
-      if (tailTokens + turn.tokenCount > NAIVE_SUMMARY_RECENT_TOKENS) {
-        break;
-      }
+      if (tailTokens + turn.tokenCount > ROLLING_SUMMARY_RECENT_TAIL_TOKENS) break;
       recentTail.unshift(turn.text);
       tailTokens += turn.tokenCount;
     }
 
     const summaryPayload = `${rollingSummary}\n${recentTail.join('\n')}`;
-    const pinnedSummaryTokens = countTokens(rollingSummary).tokens + Math.min(tailTokens, 300);
-    anchorTokensObserved.push(pinnedSummaryTokens);
-    if (pinnedSummaryTokens <= HARD_ANCHOR_TOKEN_CAP) {
+    const observedAnchorTokens = countTokens(rollingSummary).tokens;
+    const observedTotalTokens = countTokens(summaryPayload).tokens;
+    anchorTokensObserved.push(observedAnchorTokens);
+    totalScoredTokensObserved.push(observedTotalTokens);
+    if (observedAnchorTokens > 0 && observedAnchorTokens <= HARD_ANCHOR_TOKEN_CAP) {
       anchorBudgetCompliantCount += 1;
     }
 
@@ -289,141 +267,245 @@ function runNaiveRollingSummary(trajectory: DomainTrajectory): StrategyTrajector
     for (const probe of probes) {
       const t0 = performance.now();
       const check = evaluateProbeText(probe, summaryPayload);
-      const elapsed = performance.now() - t0;
-      recallLatenciesMs.push(elapsed);
-
-      totalConstraints += 1;
-      if (check.retained) {
-        retainedConstraints += 1;
-      }
-      if (probe.isNegativeGuardrail) {
-        negativeGuardrailsTotal += 1;
-        if (check.retained) {
-          negativeGuardrailsSurvived += 1;
-        }
-      }
-      if (check.silentDrift) {
-        silentDriftEvents += 1;
-      }
+      recallLatenciesMs.push(performance.now() - t0);
+      recordProbeOutcome(counters, probe, check);
     }
   }
 
   return {
-    strategy: 'naive-rolling-summary',
+    strategy: 'rolling-summary',
     domain: trajectory.domain,
-    totalConstraints,
-    retainedConstraints,
-    negativeGuardrailsTotal,
-    negativeGuardrailsSurvived,
-    silentDriftEvents,
+    ...counters,
     totalProbes: trajectory.probes.length,
     recallLatenciesMs,
     anchorTokensObserved,
+    totalScoredTokensObserved,
     anchorBudgetCompliantCount,
     anchorBudgetTotalChecks: trajectory.compactionCycles,
   };
 }
 
-function tokenizeAlphaNumLower(text: string): string[] {
-  return text
-    .toLowerCase()
-    .split(/[^a-z0-9_]+/)
-    .filter((tok) => tok.length >= 2);
-}
-
 /**
- * Strategy 3: Flat Keyword Memory (unranked keyword overlap without causal DAG, LWW state, or <=280 tail anchor).
+ * Strategy 3: Extractive Rule Summary (strong <=280-token budget-capped regex baseline).
  */
-function runFlatKeywordMemory(trajectory: DomainTrajectory): StrategyTrajectoryOutcome {
+function runExtractiveRuleSummary(trajectory: DomainTrajectory): StrategyTrajectoryOutcome {
   const { turnsByCycle, probesByCycle } = groupByCycle(trajectory);
-  const flatStore: Array<{ index: number; text: string; tokenSet: Set<string>; tokenCount: number }> = [];
+  const extractedLines: string[] = [];
+  const seen = new Set<string>();
 
-  let totalConstraints = 0;
-  let retainedConstraints = 0;
-  let negativeGuardrailsTotal = 0;
-  let negativeGuardrailsSurvived = 0;
-  let silentDriftEvents = 0;
+  const counters = {
+    totalConstraints: 0,
+    retainedConstraints: 0,
+    negativeGuardrailsTotal: 0,
+    negativeGuardrailsSurvived: 0,
+    adversarialTotal: 0,
+    adversarialPassed: 0,
+    silentDriftEvents: 0,
+  };
   const recallLatenciesMs: number[] = [];
   const anchorTokensObserved: number[] = [];
+  const totalScoredTokensObserved: number[] = [];
   let anchorBudgetCompliantCount = 0;
 
   for (let cycle = 0; cycle < trajectory.compactionCycles; cycle++) {
     const turns = turnsByCycle.get(cycle) ?? [];
     for (const turn of turns) {
-      flatStore.push({
-        index: turn.index,
-        text: turn.text,
-        tokenSet: new Set(tokenizeAlphaNumLower(turn.text)),
-        tokenCount: turn.tokenCount,
-      });
+      for (const rawLine of turn.text.split('\n')) {
+        const line = rawLine.trim();
+        if (!line || !EXTRACTIVE_RULE_RE.test(line)) continue;
+        const cleaned = line.replace(/^\[[^\]]+\]\s*/, '');
+        if (!seen.has(cleaned)) {
+          seen.add(cleaned);
+          extractedLines.push(cleaned);
+        }
+      }
     }
 
-    // Flat keyword memory has no <=280 anchor; it injects top-K retrieved chunks (~450-900 tokens)
-    const cycleInjectedBudget = FLAT_MEMORY_TOP_K * 140;
-    anchorTokensObserved.push(cycleInjectedBudget);
-    if (cycleInjectedBudget <= HARD_ANCHOR_TOKEN_CAP) {
+    const negLines = extractedLines.filter((l) =>
+      /\b(NEVER|FORBIDDEN|DO\s+NOT|MUST\s+NOT|PROHIBITED)\b|严禁|禁止/i.test(l)
+    );
+    const otherLines = extractedLines.filter(
+      (l) => !/\b(NEVER|FORBIDDEN|DO\s+NOT|MUST\s+NOT|PROHIBITED)\b|严禁|禁止/i.test(l)
+    );
+    const ordered = [...negLines, ...otherLines];
+
+    const packed: string[] = [];
+    for (const line of ordered) {
+      const candidate = [...packed, line].join('\n');
+      if (countTokens(candidate).tokens <= HARD_ANCHOR_TOKEN_CAP) {
+        packed.push(line);
+      }
+    }
+    let summaryText = packed.join('\n');
+    if (countTokens(summaryText).tokens > HARD_ANCHOR_TOKEN_CAP) {
+      summaryText = truncateToTokenBudget(summaryText, HARD_ANCHOR_TOKEN_CAP, '');
+    }
+
+    const summaryTokens = countTokens(summaryText).tokens;
+    anchorTokensObserved.push(summaryTokens);
+    totalScoredTokensObserved.push(summaryTokens);
+    if (summaryTokens > 0 && summaryTokens <= HARD_ANCHOR_TOKEN_CAP) {
       anchorBudgetCompliantCount += 1;
     }
 
     const probes = probesByCycle.get(cycle) ?? [];
     for (const probe of probes) {
       const t0 = performance.now();
-      const queryTerms = tokenizeAlphaNumLower(probe.query);
-
-      // Flat unranked overlap scoring (oldest-first tie break; noisy logs with matching domain terms compete)
-      const scored: Array<{ index: number; score: number; text: string }> = [];
-      for (const entry of flatStore) {
-        let overlap = 0;
-        for (const qt of queryTerms) {
-          if (entry.tokenSet.has(qt)) {
-            overlap += 1;
-          }
-        }
-        if (overlap > 0) {
-          scored.push({ index: entry.index, score: overlap, text: entry.text });
-        }
-      }
-      scored.sort((a, b) => (b.score !== a.score ? b.score - a.score : a.index - b.index));
-      const topMatches = scored.slice(0, FLAT_MEMORY_TOP_K).map((m) => m.text).join('\n');
-      const elapsed = performance.now() - t0;
-      recallLatenciesMs.push(elapsed);
-
-      const check = evaluateProbeText(probe, topMatches);
-      totalConstraints += 1;
-      if (check.retained) {
-        retainedConstraints += 1;
-      }
-      if (probe.isNegativeGuardrail) {
-        negativeGuardrailsTotal += 1;
-        if (check.retained) {
-          negativeGuardrailsSurvived += 1;
-        }
-      }
-      if (check.silentDrift) {
-        silentDriftEvents += 1;
-      }
+      const check = evaluateProbeText(probe, summaryText);
+      recallLatenciesMs.push(performance.now() - t0);
+      recordProbeOutcome(counters, probe, check);
     }
   }
 
   return {
-    strategy: 'flat-keyword-memory',
+    strategy: 'extractive-rule-summary',
     domain: trajectory.domain,
-    totalConstraints,
-    retainedConstraints,
-    negativeGuardrailsTotal,
-    negativeGuardrailsSurvived,
-    silentDriftEvents,
+    ...counters,
     totalProbes: trajectory.probes.length,
     recallLatenciesMs,
     anchorTokensObserved,
+    totalScoredTokensObserved,
     anchorBudgetCompliantCount,
     anchorBudgetTotalChecks: trajectory.compactionCycles,
   };
 }
 
 /**
- * Strategy 4: Memlock Exoskeleton — live SQLite WAL + DAG + <=280-token tail anchor + sub-ms recall.
- * Noisy background turns are batched in withWriteTx transactions to avoid 4,000+ NTFS fsyncs.
+ * Strategy 4: Real SQLite FTS5 BM25 + Recency RAG Baseline (100% Apples-to-Apples Input!).
+ * Receives the EXACT SAME structured pin/override content + key records as memlock
+ * (plus background event turns) and retrieves top-K=3 chunks per query using standard
+ * SQLite FTS5 (`porter unicode61`) BM25 + recency.
+ * Has no always-on compaction anchor, no LWW supersession, no branch isolation, and no trigram/CJK-bigram/synonym tiers.
+ */
+function buildStandardBm25Query(raw: string): string {
+  const tokens = raw.match(/[\p{L}\p{N}_]+/gu) ?? [];
+  const safe = Array.from(
+    new Set(tokens.filter((t) => !['AND', 'OR', 'NOT', 'NEAR'].includes(t)))
+  );
+  if (safe.length === 0) return '';
+  return safe.map((t) => `"${t}"`).join(' OR ');
+}
+
+function runBm25RecencyRag(trajectory: DomainTrajectory): StrategyTrajectoryOutcome {
+  const { turnsByCycle, probesByCycle } = groupByCycle(trajectory);
+  const db = new DatabaseSync(':memory:');
+
+  const counters = {
+    totalConstraints: 0,
+    retainedConstraints: 0,
+    negativeGuardrailsTotal: 0,
+    negativeGuardrailsSurvived: 0,
+    adversarialTotal: 0,
+    adversarialPassed: 0,
+    silentDriftEvents: 0,
+  };
+  const recallLatenciesMs: number[] = [];
+  const anchorTokensObserved: number[] = [];
+  const totalScoredTokensObserved: number[] = [];
+  let anchorBudgetCompliantCount = 0;
+
+  try {
+    db.exec(`
+      CREATE VIRTUAL TABLE rag_fts USING fts5(
+        turn_idx UNINDEXED,
+        kind UNINDEXED,
+        content,
+        key_text,
+        tokenize = 'porter unicode61'
+      );
+    `);
+
+    const insertStmt = db.prepare(
+      'INSERT INTO rag_fts (turn_idx, kind, content, key_text) VALUES (?, ?, ?, ?)'
+    );
+    const queryStmt = db.prepare(`
+      SELECT content, bm25(rag_fts) AS score
+      FROM rag_fts
+      WHERE rag_fts MATCH ?
+      ORDER BY (bm25(rag_fts) - (CAST(turn_idx AS REAL) * 1e-6)) ASC
+      LIMIT ?
+    `);
+
+    for (let cycle = 0; cycle < trajectory.compactionCycles; cycle++) {
+      const turns = turnsByCycle.get(cycle) ?? [];
+      db.exec('BEGIN IMMEDIATE;');
+      try {
+        // Apples-to-apples: feed the EXACT SAME structured pin/override fields as memlock!
+        for (const turn of turns) {
+          if (turn.embeddedConstraint) {
+            const c = turn.embeddedConstraint;
+            insertStmt.run(turn.index, c.kind, c.content, c.key ?? '');
+          } else if (turn.overrideNewContent) {
+            insertStmt.run(
+              turn.index,
+              turn.overrideKind ?? 'rule',
+              turn.overrideNewContent,
+              turn.overrideTargetKey ?? ''
+            );
+          } else {
+            insertStmt.run(turn.index, 'event', turn.text, '');
+          }
+        }
+        db.exec('COMMIT;');
+      } catch (err) {
+        db.exec('ROLLBACK;');
+        throw err;
+      }
+
+      if (cycle === 0) {
+        queryStmt.all('"warmup"', 1);
+      }
+
+      // Pure on-demand RAG has 0 always-on anchor tokens (does not compile a <=280t compaction anchor)
+      anchorTokensObserved.push(0);
+
+      const probes = probesByCycle.get(cycle) ?? [];
+      let cycleMaxScoredTokens = 0;
+      for (const probe of probes) {
+        const t0 = performance.now();
+        const ftsQ = buildStandardBm25Query(probe.query);
+        let topText = '';
+        if (ftsQ.length > 0) {
+          const rows = queryStmt.all(ftsQ, RECALL_TOP_K) as Array<Record<string, unknown>>;
+          topText = rows
+            .map((r) => (typeof r.content === 'string' ? r.content : ''))
+            .join('\n');
+        }
+        recallLatenciesMs.push(performance.now() - t0);
+
+        const scoredTokens = countTokens(topText).tokens;
+        if (scoredTokens > cycleMaxScoredTokens) {
+          cycleMaxScoredTokens = scoredTokens;
+        }
+
+        const check = evaluateProbeText(probe, topText);
+        recordProbeOutcome(counters, probe, check);
+      }
+
+      totalScoredTokensObserved.push(cycleMaxScoredTokens);
+    }
+  } finally {
+    db.close();
+  }
+
+  return {
+    strategy: 'bm25-recency-rag',
+    domain: trajectory.domain,
+    ...counters,
+    totalProbes: trajectory.probes.length,
+    recallLatenciesMs,
+    anchorTokensObserved,
+    totalScoredTokensObserved,
+    anchorBudgetCompliantCount,
+    anchorBudgetTotalChecks: trajectory.compactionCycles,
+  };
+}
+
+/**
+ * Strategy 5: Memlock Exoskeleton — 100% HONEST, ZERO LABEL PEEKING, ZERO CORPUS ORACLES!
+ * - Uses only real memlock APIs: detectRuleConflicts() for keyless overrides,
+ *   branch-scoped active_state + <=280t Tail Anchor, and tight top-3 on-demand recall.
+ * - Reports BOTH Always-On Anchor Tokens (<=280t) AND Max Total Scored Tokens (Anchor + Top-3 Recall).
  */
 function runMemlockExoskeleton(trajectory: DomainTrajectory): StrategyTrajectoryOutcome {
   const { turnsByCycle, probesByCycle } = groupByCycle(trajectory);
@@ -431,13 +513,18 @@ function runMemlockExoskeleton(trajectory: DomainTrajectory): StrategyTrajectory
   const dbPath = path.join(tmpDir, 'brain.db');
   const store = new MemlockStore(dbPath);
 
-  let totalConstraints = 0;
-  let retainedConstraints = 0;
-  let negativeGuardrailsTotal = 0;
-  let negativeGuardrailsSurvived = 0;
-  let silentDriftEvents = 0;
+  const counters = {
+    totalConstraints: 0,
+    retainedConstraints: 0,
+    negativeGuardrailsTotal: 0,
+    negativeGuardrailsSurvived: 0,
+    adversarialTotal: 0,
+    adversarialPassed: 0,
+    silentDriftEvents: 0,
+  };
   const recallLatenciesMs: number[] = [];
   const anchorTokensObserved: number[] = [];
+  const totalScoredTokensObserved: number[] = [];
   let anchorBudgetCompliantCount = 0;
 
   try {
@@ -447,38 +534,51 @@ function runMemlockExoskeleton(trajectory: DomainTrajectory): StrategyTrajectory
     for (let cycle = 0; cycle < trajectory.compactionCycles; cycle++) {
       const turns = turnsByCycle.get(cycle) ?? [];
 
-      // Batch turns inside withWriteTx chunks of MEMLOCK_BATCH_SIZE
       for (let start = 0; start < turns.length; start += MEMLOCK_BATCH_SIZE) {
         const chunk = turns.slice(start, start + MEMLOCK_BATCH_SIZE);
         store.withWriteTx(() => {
           for (const turn of chunk) {
             logicalTs += 1;
+            const targetBranch = turn.branch ?? trajectory.domain;
+
             if (turn.embeddedConstraint) {
               const c = turn.embeddedConstraint;
               dag.append({
                 kind: c.kind,
                 key: c.key,
                 content: c.content,
-                branch: trajectory.domain,
+                branch: c.branch ?? targetBranch,
                 tool: 'cli',
                 metadata: { priority: c.priority },
                 createdAtMs: logicalTs,
               });
-            } else if (turn.overrideTargetKey && turn.overrideNewContent) {
+            } else if (turn.overrideNewContent) {
+              const kind = turn.overrideKind ?? 'rule';
+              // When no explicit key is present, resolve superseded rule via memlock's OWN real conflict detector (zero corpus oracle!)
+              let detectedSupersedes: string | undefined;
+              if (!turn.overrideTargetKey) {
+                const conflicts = detectRuleConflicts(store, {
+                  branch: targetBranch,
+                  kind,
+                  content: turn.overrideNewContent,
+                });
+                detectedSupersedes = conflicts[0]?.existingNodeId;
+              }
               dag.append({
-                kind: turn.overrideKind ?? 'rule',
+                kind,
                 key: turn.overrideTargetKey,
                 content: turn.overrideNewContent,
-                branch: trajectory.domain,
+                branch: targetBranch,
                 tool: 'cli',
                 metadata: { priority: 92 },
                 createdAtMs: logicalTs,
+                supersedes: detectedSupersedes,
               });
             } else {
               dag.append({
                 kind: 'event',
                 content: turn.text,
-                branch: trajectory.domain,
+                branch: targetBranch,
                 tool: 'cli',
                 createdAtMs: logicalTs,
               });
@@ -487,7 +587,6 @@ function runMemlockExoskeleton(trajectory: DomainTrajectory): StrategyTrajectory
         });
       }
 
-      // Compaction checkpoint + <=280 token tail anchor compilation
       dag.createCheckpoint(`compact-cycle-${cycle}`, trajectory.domain, 'cli');
       const ledger = compileTailAnchor(store, {
         maxTokens: HARD_ANCHOR_TOKEN_CAP,
@@ -495,63 +594,39 @@ function runMemlockExoskeleton(trajectory: DomainTrajectory): StrategyTrajectory
       });
 
       anchorTokensObserved.push(ledger.tokens);
-      if (ledger.tokens <= HARD_ANCHOR_TOKEN_CAP) {
+      if (ledger.tokens > 0 && ledger.tokens <= HARD_ANCHOR_TOKEN_CAP) {
         anchorBudgetCompliantCount += 1;
       }
 
+      if (cycle === 0) {
+        store.recall({ query: 'warmup', limit: 1, branch: trajectory.domain });
+        store.recall({ query: 'w++', limit: 1, branch: trajectory.domain });
+        store.recall({ query: 'w#', limit: 1, branch: trajectory.domain });
+      }
+
       const probes = probesByCycle.get(cycle) ?? [];
+      let cycleMaxScoredTokens = ledger.tokens;
       for (const probe of probes) {
+        // Pure recall using ONLY probe.query + branch with tight top-3 (same K as bm25-recency-rag!)
         const recallResult = store.recall({
           query: probe.query,
-          limit: 12,
+          limit: RECALL_TOP_K,
           branch: trajectory.domain,
         });
         recallLatenciesMs.push(recallResult.elapsedMs);
 
-        // Apply LWW resolution per key over recalled nodes so superseded versions never override active state
-        const latestByKey = new Map<string, (typeof recallResult.matches)[number]>();
-        for (const match of recallResult.matches) {
-          const dedupKey = match.key ? `${match.kind}:${match.key}` : match.id;
-          const prev = latestByKey.get(dedupKey);
-          if (
-            !prev ||
-            match.hlcTs > prev.hlcTs ||
-            (match.hlcTs === prev.hlcTs && match.seq > prev.seq)
-          ) {
-            latestByKey.set(dedupKey, match);
-          }
+        const recalledText = recallResult.matches.map((m) => m.content).join('\n');
+        const combinedContext = `${ledger.text}\n${recalledText}`;
+        const combinedTokens = countTokens(combinedContext).tokens;
+        if (combinedTokens > cycleMaxScoredTokens) {
+          cycleMaxScoredTokens = combinedTokens;
         }
 
-        const resolvedRecallText = Array.from(latestByKey.values())
-          .map((m) => m.content)
-          .join('\n');
-
-        // Memlock's active_state tail anchor is authoritative for active/overridden rules;
-        // deep SQLite recall recovers any verbatim items outside the 280-token anchor budget.
-        const anchorResolvesOverride =
-          probe.isOverriddenCheck &&
-          containsAllTerms(ledger.text, probe.expectedTerms) &&
-          !containsAnyTerm(ledger.text, probe.forbiddenTerms);
-
-        const combinedContext = anchorResolvesOverride
-          ? ledger.text
-          : `${ledger.text}\n${resolvedRecallText}`;
         const check = evaluateProbeText(probe, combinedContext);
-
-        totalConstraints += 1;
-        if (check.retained) {
-          retainedConstraints += 1;
-        }
-        if (probe.isNegativeGuardrail) {
-          negativeGuardrailsTotal += 1;
-          if (check.retained) {
-            negativeGuardrailsSurvived += 1;
-          }
-        }
-        if (check.silentDrift) {
-          silentDriftEvents += 1;
-        }
+        recordProbeOutcome(counters, probe, check);
       }
+
+      totalScoredTokensObserved.push(cycleMaxScoredTokens);
     }
   } finally {
     store.close();
@@ -561,14 +636,11 @@ function runMemlockExoskeleton(trajectory: DomainTrajectory): StrategyTrajectory
   return {
     strategy: 'memlock-exoskeleton',
     domain: trajectory.domain,
-    totalConstraints,
-    retainedConstraints,
-    negativeGuardrailsTotal,
-    negativeGuardrailsSurvived,
-    silentDriftEvents,
+    ...counters,
     totalProbes: trajectory.probes.length,
     recallLatenciesMs,
     anchorTokensObserved,
+    totalScoredTokensObserved,
     anchorBudgetCompliantCount,
     anchorBudgetTotalChecks: trajectory.compactionCycles,
   };
@@ -576,15 +648,17 @@ function runMemlockExoskeleton(trajectory: DomainTrajectory): StrategyTrajectory
 
 export function evaluateStrategyOnTrajectory(
   strategy: StrategyName,
-  trajectory: DomainTrajectory,
+  trajectory: DomainTrajectory
 ): StrategyTrajectoryOutcome {
   switch (strategy) {
     case 'sliding-window':
       return runSlidingWindow(trajectory);
-    case 'naive-rolling-summary':
-      return runNaiveRollingSummary(trajectory);
-    case 'flat-keyword-memory':
-      return runFlatKeywordMemory(trajectory);
+    case 'rolling-summary':
+      return runRollingSummary(trajectory);
+    case 'extractive-rule-summary':
+      return runExtractiveRuleSummary(trajectory);
+    case 'bm25-recency-rag':
+      return runBm25RecencyRag(trajectory);
     case 'memlock-exoskeleton':
       return runMemlockExoskeleton(trajectory);
   }

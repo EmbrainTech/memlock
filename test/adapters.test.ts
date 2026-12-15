@@ -28,8 +28,10 @@ describe('Cross-Tool Init Adapters (Zero-Clobber, Idempotent, Dry-Run, Parse Saf
       const first = initAdapters({
         dir,
         tools: [...SUPPORTED_ADAPTER_TOOLS],
+        bin: 'npx',
       });
       assert.ok(first);
+      assert.equal(first.commandMode, 'npx');
 
       // Verify claude-code artifacts
       const mcpJson = JSON.parse(fs.readFileSync(path.join(dir, '.mcp.json'), 'utf8')) as {
@@ -38,7 +40,7 @@ describe('Cross-Tool Init Adapters (Zero-Clobber, Idempotent, Dry-Run, Parse Saf
       assert.deepEqual(mcpJson.mcpServers?.['memlock'], {
         type: 'stdio',
         command: 'npx',
-        args: ['-y', 'memlock', 'mcp'],
+        args: ['-y', 'memlock', 'mcp', '--dir', '.'],
       });
 
       const claudeSettings = JSON.parse(
@@ -53,25 +55,27 @@ describe('Cross-Tool Init Adapters (Zero-Clobber, Idempotent, Dry-Run, Parse Saf
         claudeSettings.hooks?.SessionStart?.some(
           (entry) =>
             entry.matcher === 'compact|startup|resume' &&
-            entry.hooks?.some((h) => h.command === 'npx -y memlock anchor --quiet'),
+            entry.hooks?.some((h) => h.command === 'npx -y memlock hook session-start --dir .'),
         ),
       );
       assert.ok(
         claudeSettings.hooks?.PreCompact?.some((entry) =>
           entry.hooks?.some(
-            (h) => h.command === 'npx -y memlock checkpoint --label pre-compact --tool claude-code --quiet',
+            (h) => h.command === 'npx -y memlock hook pre-compact --tool claude-code --dir .',
           ),
         ),
       );
 
       const claudeMd = fs.readFileSync(path.join(dir, 'CLAUDE.md'), 'utf8');
       assert.ok(claudeMd.includes('<!-- memlock:begin -->'));
+      assert.ok(claudeMd.includes('.memlock/ANCHOR.md'));
       assert.ok(claudeMd.includes('<!-- memlock:end -->'));
 
       // Verify codex-cli artifacts
       const codexToml = fs.readFileSync(path.join(dir, '.codex', 'config.toml'), 'utf8');
       assert.ok(codexToml.includes('# memlock:begin'));
       assert.ok(codexToml.includes('[mcp_servers.memlock]'));
+      assert.ok(codexToml.includes('"--dir", "."'));
       assert.ok(codexToml.includes('enabled = true'));
       assert.ok(codexToml.includes('# memlock:end'));
 
@@ -86,7 +90,7 @@ describe('Cross-Tool Init Adapters (Zero-Clobber, Idempotent, Dry-Run, Parse Saf
       ) as { mcpServers?: Record<string, unknown> };
       assert.deepEqual(cursorMcp.mcpServers?.['memlock'], {
         command: 'npx',
-        args: ['-y', 'memlock', 'mcp'],
+        args: ['-y', 'memlock', 'mcp', '--dir', '.'],
       });
       const cursorRule = fs.readFileSync(path.join(dir, '.cursor', 'rules', 'memlock.mdc'), 'utf8');
       assert.ok(cursorRule.includes('alwaysApply: true'));
@@ -97,7 +101,7 @@ describe('Cross-Tool Init Adapters (Zero-Clobber, Idempotent, Dry-Run, Parse Saf
       };
       assert.deepEqual(opencodeJson.mcp?.['memlock'], {
         type: 'local',
-        command: ['npx', '-y', 'memlock', 'mcp'],
+        command: ['npx', '-y', 'memlock', 'mcp', '--dir', '.'],
         enabled: true,
       });
 
@@ -107,7 +111,7 @@ describe('Cross-Tool Init Adapters (Zero-Clobber, Idempotent, Dry-Run, Parse Saf
       ) as { mcpServers?: Record<string, unknown> };
       assert.deepEqual(geminiSettings.mcpServers?.['memlock'], {
         command: 'npx',
-        args: ['-y', 'memlock', 'mcp'],
+        args: ['-y', 'memlock', 'mcp', '--dir', '.'],
       });
       const geminiMd = fs.readFileSync(path.join(dir, 'GEMINI.md'), 'utf8');
       assert.ok(geminiMd.includes('<!-- memlock:begin -->'));
@@ -132,22 +136,32 @@ describe('Cross-Tool Init Adapters (Zero-Clobber, Idempotent, Dry-Run, Parse Saf
       const second = initAdapters({
         dir,
         tools: [...SUPPORTED_ADAPTER_TOOLS],
-      }) as { changed?: boolean; files?: Array<{ changed?: boolean }> };
-
-      if (typeof second.changed === 'boolean') {
-        assert.equal(second.changed, false);
+        bin: 'npx',
+      });
+      assert.equal(second.changed, false);
+      for (const f of second.files) {
+        assert.equal(f.changed, false);
       }
-      if (Array.isArray(second.files)) {
-        for (const f of second.files) {
-          if (typeof f.changed === 'boolean') {
-            assert.equal(f.changed, false);
-          }
-        }
-      }
-
       for (const rel of targetRelPaths) {
         const after = fs.readFileSync(path.join(dir, rel), 'utf8');
         assert.equal(after, beforeSecond.get(rel), `${rel} must not change on second init`);
+      }
+
+      // Verify direct installed binary mode when bin='memlock'
+      const binDir = makeTempDir('memlock-adapters-bin-');
+      try {
+        const binRes = initAdapters({ dir: binDir, tools: ['claude-code'], bin: 'memlock' });
+        assert.equal(binRes.commandMode, 'binary');
+        const binMcp = JSON.parse(fs.readFileSync(path.join(binDir, '.mcp.json'), 'utf8')) as {
+          mcpServers?: Record<string, unknown>;
+        };
+        assert.deepEqual(binMcp.mcpServers?.['memlock'], {
+          type: 'stdio',
+          command: 'memlock',
+          args: ['mcp', '--dir', '.'],
+        });
+      } finally {
+        cleanupDir(binDir);
       }
     } finally {
       cleanupDir(dir);
@@ -161,7 +175,6 @@ describe('Cross-Tool Init Adapters (Zero-Clobber, Idempotent, Dry-Run, Parse Saf
       fs.mkdirSync(path.join(dir, '.codex'), { recursive: true });
       fs.mkdirSync(path.join(dir, '.gemini'), { recursive: true });
 
-      // Existing JSON with custom servers, hooks, and settings
       fs.writeFileSync(
         path.join(dir, '.mcp.json'),
         JSON.stringify({ mcpServers: { custom: { command: 'echo', args: ['hi'] } } }, null, 2),
@@ -188,7 +201,6 @@ describe('Cross-Tool Init Adapters (Zero-Clobber, Idempotent, Dry-Run, Parse Saf
         JSON.stringify({ customFlag: true, mcpServers: { other: { command: 'node' } } }),
       );
 
-      // Files intentionally WITHOUT trailing newline
       fs.writeFileSync(path.join(dir, 'CLAUDE.md'), '# User Claude Instructions\nKeep me intact');
       fs.writeFileSync(path.join(dir, 'AGENTS.md'), '# User Agents\nNo trailing newline');
       fs.writeFileSync(path.join(dir, 'GEMINI.md'), '# User Gemini\nNo trailing newline');
@@ -197,7 +209,7 @@ describe('Cross-Tool Init Adapters (Zero-Clobber, Idempotent, Dry-Run, Parse Saf
         'model = "custom"\n[mcp_servers.other]\ncommand = "echo"',
       );
 
-      initAdapters({ dir, tools: [...SUPPORTED_ADAPTER_TOOLS] });
+      initAdapters({ dir, tools: [...SUPPORTED_ADAPTER_TOOLS], bin: 'npx' });
 
       const mcpJson = JSON.parse(fs.readFileSync(path.join(dir, '.mcp.json'), 'utf8')) as {
         mcpServers: Record<string, unknown>;
@@ -219,7 +231,7 @@ describe('Cross-Tool Init Adapters (Zero-Clobber, Idempotent, Dry-Run, Parse Saf
       );
       assert.ok(
         claudeSettings.hooks.SessionStart.some((e) =>
-          e.hooks.some((h) => h.command === 'npx -y memlock anchor --quiet'),
+          e.hooks.some((h) => h.command === 'npx -y memlock hook session-start --dir .'),
         ),
       );
 
@@ -238,7 +250,6 @@ describe('Cross-Tool Init Adapters (Zero-Clobber, Idempotent, Dry-Run, Parse Saf
       assert.ok(geminiSettings.mcpServers['other']);
       assert.ok(geminiSettings.mcpServers['memlock']);
 
-      // Verify leading newline inserted before appended marker blocks
       const claudeMd = fs.readFileSync(path.join(dir, 'CLAUDE.md'), 'utf8');
       assert.ok(claudeMd.includes('Keep me intact\n'));
       assert.equal(claudeMd.includes('Keep me intact<!-- memlock:begin -->'), false);
@@ -272,7 +283,6 @@ describe('Cross-Tool Init Adapters (Zero-Clobber, Idempotent, Dry-Run, Parse Saf
       cleanupDir(dryDir);
     }
 
-    // Invalid JSON must fail safely without clobbering
     const badJsonDir = makeTempDir('memlock-adapters-badjson-');
     try {
       const broken = '{ invalid json !!!';
@@ -287,7 +297,6 @@ describe('Cross-Tool Init Adapters (Zero-Clobber, Idempotent, Dry-Run, Parse Saf
       cleanupDir(badJsonDir);
     }
 
-    // Malformed hooks in .claude/settings.json must throw MEMLOCK_CONFIG_PARSE_ERROR
     const badHooksDir = makeTempDir('memlock-adapters-badhooks-');
     try {
       fs.mkdirSync(path.join(badHooksDir, '.claude'), { recursive: true });

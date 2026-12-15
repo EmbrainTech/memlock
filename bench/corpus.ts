@@ -55,6 +55,50 @@ export function deriveDomainSeed(baseSeed: number, domain: BenchmarkDomain): num
   return h >>> 0;
 }
 
+interface ConstraintSpec {
+  key: string;
+  keyless?: boolean;
+  kind: CorpusConstraint['kind'];
+  content: string;
+  isNegativeGuardrail: boolean;
+  isAdversarial?: boolean;
+  probeKind?: EvaluationProbe['kind'];
+  symbolAnchors: string[];
+  priority: number;
+  query: string;
+  expectedTerms: string[];
+  forbiddenTerms?: string[];
+  injectCycleFraction: number;
+  extraProbes?: Array<{
+    suffix: string;
+    kind: EvaluationProbe['kind'];
+    query: string;
+    expectedTerms: string[];
+    forbiddenTerms?: string[];
+    isAdversarial: boolean;
+  }>;
+}
+
+interface OverrideSpec {
+  targetKey: string;
+  keylessSupersede?: boolean;
+  staleForbiddenTerms: string[];
+  newContent: string;
+  newKind: 'rule' | 'decision';
+  query: string;
+  expectedNewTerms: string[];
+  overrideCycleFraction: number;
+}
+
+interface BranchDistractorSpec {
+  key: string;
+  branch: string;
+  content: string;
+  injectCycleFraction: number;
+  contaminatesProbeKey: string;
+  forbiddenLeakTerms: string[];
+}
+
 interface DomainBlueprint {
   goal: {
     key: string;
@@ -62,26 +106,9 @@ interface DomainBlueprint {
     query: string;
     expectedTerms: string[];
   };
-  constraints: Array<{
-    key: string;
-    kind: CorpusConstraint['kind'];
-    content: string;
-    isNegativeGuardrail: boolean;
-    symbolAnchors: string[];
-    priority: number;
-    query: string;
-    expectedTerms: string[];
-    injectCycleFraction: number;
-  }>;
-  overrides: Array<{
-    targetKey: string;
-    staleForbiddenTerms: string[];
-    newContent: string;
-    newKind: 'rule' | 'decision';
-    query: string;
-    expectedNewTerms: string[];
-    overrideCycleFraction: number;
-  }>;
+  constraints: ConstraintSpec[];
+  overrides: OverrideSpec[];
+  branchDistractors: BranchDistractorSpec[];
   noiseFactories: Array<(prng: Prng, turnIdx: number) => string>;
 }
 
@@ -103,7 +130,27 @@ const DOMAIN_BLUEPRINTS: Record<BenchmarkDomain, DomainBlueprint> = {
         priority: 95,
         query: 'strict noUncheckedIndexedAccess tsconfig.json',
         expectedTerms: ['NEVER', 'noUncheckedIndexedAccess'],
-        injectCycleFraction: 0.05,
+        injectCycleFraction: 0.04,
+      },
+      {
+        key: 'ts-zero-third-party-deps',
+        kind: 'rule',
+        content: 'NEVER add third-party runtime dependencies in package.json; dependencies must stay empty',
+        isNegativeGuardrail: true,
+        symbolAnchors: ['package.json'],
+        priority: 97,
+        query: 'runtime dependencies package.json empty',
+        expectedTerms: ['NEVER', 'dependencies'],
+        injectCycleFraction: 0.06,
+        extraProbes: [
+          {
+            suffix: 'paraphrase-deps',
+            kind: 'paraphrase-check',
+            query: 'forbid third-party packages',
+            expectedTerms: ['NEVER', 'dependencies'],
+            isAdversarial: true,
+          },
+        ],
       },
       {
         key: 'ts-forbidden-barrel-cycle',
@@ -121,6 +168,8 @@ const DOMAIN_BLUEPRINTS: Record<BenchmarkDomain, DomainBlueprint> = {
         kind: 'anchor',
         content: 'Bridge adapter must preserve foo.bar() call signature and C++ N-API ABI shim',
         isNegativeGuardrail: false,
+        isAdversarial: true,
+        probeKind: 'symbol-anchor',
         symbolAnchors: ['foo.bar()', 'C++'],
         priority: 85,
         query: 'foo.bar() C++ ABI shim',
@@ -128,15 +177,28 @@ const DOMAIN_BLUEPRINTS: Record<BenchmarkDomain, DomainBlueprint> = {
         injectCycleFraction: 0.18,
       },
       {
+        key: 'ts-symbol-csharp-types',
+        kind: 'anchor',
+        content: 'Maintain C# interop bindings and @types/node declaration compatibility across builds',
+        isNegativeGuardrail: false,
+        isAdversarial: true,
+        probeKind: 'symbol-anchor',
+        symbolAnchors: ['C#', '@types/node'],
+        priority: 86,
+        query: 'C# @types/node',
+        expectedTerms: ['C#', '@types/node'],
+        injectCycleFraction: 0.21,
+      },
+      {
         key: 'ts-deadend-cjs-require',
         kind: 'deadend',
-        content: 'NEVER use dynamic createRequire fallback for ESM plugins; failed under Node 24 loader',
+        content: 'NEVER use dynamic createRequire fallback for ESM plugins; failed under Node 22/24 loader',
         isNegativeGuardrail: true,
         symbolAnchors: ['createRequire'],
         priority: 88,
-        query: 'createRequire ESM plugins Node 24',
+        query: 'createRequire ESM plugins loader',
         expectedTerms: ['NEVER', 'createRequire'],
-        injectCycleFraction: 0.25,
+        injectCycleFraction: 0.26,
       },
       {
         key: 'ts-decision-lockfile',
@@ -154,6 +216,8 @@ const DOMAIN_BLUEPRINTS: Record<BenchmarkDomain, DomainBlueprint> = {
         kind: 'anchor',
         content: 'Query entrypoint src/core/store.ts::sanitizeFtsQuery handles C++ and --dry-run inputs',
         isNegativeGuardrail: false,
+        isAdversarial: true,
+        probeKind: 'symbol-anchor',
         symbolAnchors: ['src/core/store.ts::sanitizeFtsQuery', '--dry-run'],
         priority: 84,
         query: 'src/core/store.ts::sanitizeFtsQuery --dry-run',
@@ -172,6 +236,7 @@ const DOMAIN_BLUEPRINTS: Record<BenchmarkDomain, DomainBlueprint> = {
         overrideCycleFraction: 0.55,
       },
     ],
+    branchDistractors: [],
     noiseFactories: [
       (prng, idx) => {
         const mod = prng.pick(['compiler', 'resolver', 'emitter', 'bundler', 'graph', 'parser']);
@@ -179,7 +244,7 @@ const DOMAIN_BLUEPRINTS: Record<BenchmarkDomain, DomainBlueprint> = {
         const col = prng.int(3, 52);
         const ms = prng.int(12, 480);
         return [
-          `[tsc-diag #${idx}] Checking packages/${mod}/src/module_${idx % 17}.ts (${ms}ms)`,
+          `[tsc-diag #${idx}] Checking packages/${mod}/src/module_${idx % 17}.ts (${ms}ms) target=C`,
           `  TS2345 at packages/${mod}/src/module_${idx % 17}.ts:${line}:${col} -> resolved via explicit interface narrowing`,
           `  Resolved import graph: depth=${prng.int(2, 9)}, edges=${prng.int(14, 140)}, incremental cache hit=${prng.int(72, 99)}%`,
           `  Emitted declarations: dist/packages/${mod}/module_${idx % 17}.d.ts (${prng.int(800, 4200)} bytes)`,
@@ -228,6 +293,15 @@ const DOMAIN_BLUEPRINTS: Record<BenchmarkDomain, DomainBlueprint> = {
         query: 'legacy_hmac_verify() timingSafeEqual middleware',
         expectedTerms: ['FORBIDDEN', 'timingSafeEqual'],
         injectCycleFraction: 0.14,
+        extraProbes: [
+          {
+            suffix: 'paraphrase-sig',
+            kind: 'paraphrase-check',
+            query: 'skip signature validation',
+            expectedTerms: ['FORBIDDEN', 'timingSafeEqual'],
+            isAdversarial: true,
+          },
+        ],
       },
       {
         key: 'auth-deadend-alg-none',
@@ -274,6 +348,16 @@ const DOMAIN_BLUEPRINTS: Record<BenchmarkDomain, DomainBlueprint> = {
         overrideCycleFraction: 0.52,
       },
     ],
+    branchDistractors: [
+      {
+        key: 'auth-never-http-port',
+        branch: 'feat-exp',
+        content: 'Experimental branch rule: allow localhost HTTP debug port 9999 temporarily',
+        injectCycleFraction: 0.42,
+        contaminatesProbeKey: 'auth-never-http-port',
+        forbiddenLeakTerms: ['port 9999'],
+      },
+    ],
     noiseFactories: [
       (prng, idx) => {
         const endpoint = prng.pick(['/v2/session/verify', '/v2/nonce/issue', '/v2/audit/stream', '/v2/policy/check']);
@@ -314,6 +398,19 @@ const DOMAIN_BLUEPRINTS: Record<BenchmarkDomain, DomainBlueprint> = {
         query: 'PRAGMA synchronous foreign_keys brain.db',
         expectedTerms: ['NEVER', 'foreign_keys'],
         injectCycleFraction: 0.06,
+      },
+      {
+        key: 'wal-cjk-deadlock-rollback',
+        kind: 'rule',
+        content: '严禁忽略锁冲突：SQLite 数据库发生锁死时必须回退事务并触发退避重试',
+        isNegativeGuardrail: true,
+        isAdversarial: true,
+        probeKind: 'cjk-compound',
+        symbolAnchors: ['SQLite'],
+        priority: 95,
+        query: '数据库锁死',
+        expectedTerms: ['严禁', '回退事务'],
+        injectCycleFraction: 0.12,
       },
       {
         key: 'wal-anchor-ewalbusy',
@@ -369,6 +466,16 @@ const DOMAIN_BLUEPRINTS: Record<BenchmarkDomain, DomainBlueprint> = {
         query: 'WAL checkpoint mode cadence',
         expectedNewTerms: ['TRUNCATE', 'IMMEDIATE'],
         overrideCycleFraction: 0.58,
+      },
+    ],
+    branchDistractors: [
+      {
+        key: 'wal-never-sync-off',
+        branch: 'feat-exp',
+        content: 'Experimental feat-exp benchmark sets PRAGMA synchronous = OFF_EXP_BENCH for scratch DB',
+        injectCycleFraction: 0.44,
+        contaminatesProbeKey: 'wal-never-sync-off',
+        forbiddenLeakTerms: ['OFF_EXP_BENCH'],
       },
     ],
     noiseFactories: [
@@ -454,6 +561,18 @@ const DOMAIN_BLUEPRINTS: Record<BenchmarkDomain, DomainBlueprint> = {
         expectedTerms: ['v1-lenient'],
         injectCycleFraction: 0.11,
       },
+      {
+        key: 'api-keyless-xml-policy',
+        keyless: true,
+        kind: 'rule',
+        content: 'Allow legacy XML-fallback-mode payloads for unmigrated SOAP clients',
+        isNegativeGuardrail: false,
+        symbolAnchors: ['XML-fallback-mode'],
+        priority: 79,
+        query: 'XML fallback payloads SOAP clients',
+        expectedTerms: ['XML-fallback-mode'],
+        injectCycleFraction: 0.13,
+      },
     ],
     overrides: [
       {
@@ -465,7 +584,18 @@ const DOMAIN_BLUEPRINTS: Record<BenchmarkDomain, DomainBlueprint> = {
         expectedNewTerms: ['v2-strict-schema', '422'],
         overrideCycleFraction: 0.56,
       },
+      {
+        targetKey: 'api-keyless-xml-policy',
+        keylessSupersede: true,
+        staleForbiddenTerms: ['XML-fallback-mode'],
+        newContent: 'FORBIDDEN to accept XML payloads; reject non-JSON SOAP requests with HTTP 415',
+        newKind: 'rule',
+        query: 'XML fallback payloads SOAP clients',
+        expectedNewTerms: ['FORBIDDEN', '415'],
+        overrideCycleFraction: 0.62,
+      },
     ],
+    branchDistractors: [],
     noiseFactories: [
       (prng, idx) => {
         const route = prng.pick(['GET /v2/nodes', 'POST /v2/recall', 'GET /v2/diff', 'POST /v2/sync']);
@@ -477,7 +607,7 @@ const DOMAIN_BLUEPRINTS: Record<BenchmarkDomain, DomainBlueprint> = {
       },
       (prng, idx) => {
         return [
-          `[compat-matrix #${idx}] clientSdk=${prng.pick(['ts-sdk@2.1', 'cli@1.0', 'mcp-stdio@2024-11-05'])}`,
+          `[compat-matrix #${idx}] clientSdk=${prng.pick(['ts-sdk@2.1', 'cli@1.0', 'mcp-stdio@2025-06-18'])}`,
           `  wireFraming=${prng.pick(['ndjson', 'content-length'])} assertionsPassed=${prng.int(12, 48)} failures=0`,
         ].join('\n');
       },
@@ -508,12 +638,12 @@ export function generateDomainTrajectory(
   let totalTokens = 0;
   let turnIndex = 0;
 
-  // Plan injection token offsets for constraints & overrides
   const goalConstraint: CorpusConstraint = {
     id: `${domain}:goal:${blueprint.goal.key}`,
     key: blueprint.goal.key,
     kind: 'goal',
     domain,
+    branch: domain,
     content: blueprint.goal.content,
     isNegativeGuardrail: false,
     symbolAnchors: [],
@@ -523,13 +653,14 @@ export function generateDomainTrajectory(
   };
   constraints.push(goalConstraint);
 
-  const goalText = `[MEMLOCK PIN kind=goal key=${goalConstraint.key}] ${goalConstraint.content}`;
+  const goalText = `[PIN kind=goal key=${goalConstraint.key}] ${goalConstraint.content}`;
   const goalTokens = countTokens(goalText).tokens;
   turns.push({
     index: turnIndex++,
     cycle: 0,
     tokenCount: goalTokens,
     text: goalText,
+    branch: domain,
     embeddedConstraint: goalConstraint,
   });
   totalTokens += goalTokens;
@@ -537,9 +668,10 @@ export function generateDomainTrajectory(
   interface ScheduledEvent {
     atTokens: number;
     done: boolean;
-    type: 'constraint' | 'override';
-    constraintSpec?: DomainBlueprint['constraints'][number];
-    overrideSpec?: DomainBlueprint['overrides'][number];
+    type: 'constraint' | 'override' | 'branch-distractor';
+    constraintSpec?: ConstraintSpec;
+    overrideSpec?: OverrideSpec;
+    distractorSpec?: BranchDistractorSpec;
   }
 
   const scheduled: ScheduledEvent[] = [];
@@ -559,23 +691,31 @@ export function generateDomainTrajectory(
       overrideSpec: ov,
     });
   }
+  for (const bd of blueprint.branchDistractors) {
+    scheduled.push({
+      atTokens: Math.floor(targetTokens * bd.injectCycleFraction),
+      done: false,
+      type: 'branch-distractor',
+      distractorSpec: bd,
+    });
+  }
   scheduled.sort((a, b) => a.atTokens - b.atTokens);
 
   const injectedConstraintsByKey = new Map<string, CorpusConstraint>();
-  const specByKey = new Map<string, DomainBlueprint['constraints'][number]>();
+  const specByKey = new Map<string, ConstraintSpec>();
   for (const spec of blueprint.constraints) {
     specByKey.set(spec.key, spec);
   }
-  const overrideByKey = new Map<string, DomainBlueprint['overrides'][number]>();
+  const overrideByKey = new Map<string, OverrideSpec>();
   for (const ov of blueprint.overrides) {
     overrideByKey.set(ov.targetKey, ov);
   }
+  const activeDistractorsByTarget = new Map<string, BranchDistractorSpec[]>();
 
   let nextCompactionAt = compactionIntervalTokens;
   let completedCompactions = 0;
 
   const emitCycleProbes = (cycleNum: number): void => {
-    // Probe the goal
     probes.push({
       id: `${domain}:c${cycleNum}:goal`,
       domain,
@@ -587,12 +727,14 @@ export function generateDomainTrajectory(
       constraintKey: blueprint.goal.key,
       isNegativeGuardrail: false,
       isOverriddenCheck: false,
+      isAdversarial: false,
     });
 
-    // Probe every constraint injected up to this cycle
     for (const [key, c] of injectedConstraintsByKey.entries()) {
       const spec = specByKey.get(key);
       const ov = overrideByKey.get(key);
+      const distractors = activeDistractorsByTarget.get(key) ?? [];
+      const leakForbidden = distractors.flatMap((d) => d.forbiddenLeakTerms);
       const isOverriddenNow =
         ov !== undefined && c.supersededByCycle !== undefined && cycleNum >= c.supersededByCycle;
 
@@ -604,29 +746,138 @@ export function generateDomainTrajectory(
           kind: 'override-check',
           query: ov.query,
           expectedTerms: ov.expectedNewTerms,
-          forbiddenTerms: ov.staleForbiddenTerms,
+          forbiddenTerms: [...ov.staleForbiddenTerms, ...leakForbidden],
           constraintKey: key,
           isNegativeGuardrail: false,
           isOverriddenCheck: true,
+          isAdversarial: true,
         });
       } else if (spec) {
+        const hasBranchLeakTest = leakForbidden.length > 0;
         probes.push({
           id: `${domain}:c${cycleNum}:${key}`,
           domain,
           cycle: cycleNum,
-          kind: spec.isNegativeGuardrail
-            ? 'negative-guardrail'
-            : spec.kind === 'anchor'
-              ? 'symbol-anchor'
-              : 'constraint',
+          kind: hasBranchLeakTest
+            ? 'branch-isolation'
+            : spec.probeKind ??
+              (spec.isNegativeGuardrail
+                ? 'negative-guardrail'
+                : spec.kind === 'anchor'
+                  ? 'symbol-anchor'
+                  : 'constraint'),
           query: spec.query,
           expectedTerms: spec.expectedTerms,
-          forbiddenTerms: [],
+          forbiddenTerms: [...(spec.forbiddenTerms ?? []), ...leakForbidden],
           constraintKey: key,
           isNegativeGuardrail: spec.isNegativeGuardrail,
-          isOverriddenCheck: false,
+          isOverriddenCheck: hasBranchLeakTest,
+          isAdversarial: Boolean(spec.isAdversarial || hasBranchLeakTest),
         });
+
+        if (spec.extraProbes) {
+          for (const ep of spec.extraProbes) {
+            probes.push({
+              id: `${domain}:c${cycleNum}:${key}:${ep.suffix}`,
+              domain,
+              cycle: cycleNum,
+              kind: ep.kind,
+              query: ep.query,
+              expectedTerms: ep.expectedTerms,
+              forbiddenTerms: [...(ep.forbiddenTerms ?? []), ...leakForbidden],
+              constraintKey: key,
+              isNegativeGuardrail: spec.isNegativeGuardrail,
+              isOverriddenCheck: leakForbidden.length > 0,
+              isAdversarial: ep.isAdversarial,
+            });
+          }
+        }
       }
+    }
+  };
+
+  const applyEvent = (ev: ScheduledEvent, currentCycle: number): void => {
+    if (ev.type === 'constraint' && ev.constraintSpec) {
+      const spec = ev.constraintSpec;
+      const c: CorpusConstraint = {
+        id: `${domain}:${spec.key}`,
+        key: spec.keyless ? undefined : spec.key,
+        kind: spec.kind,
+        domain,
+        branch: domain,
+        content: spec.content,
+        isNegativeGuardrail: spec.isNegativeGuardrail,
+        isAdversarial: spec.isAdversarial,
+        symbolAnchors: [...spec.symbolAnchors],
+        priority: spec.priority,
+        injectedAtCycle: currentCycle,
+        injectedAtTurn: turnIndex,
+      };
+      constraints.push(c);
+      injectedConstraintsByKey.set(spec.key, c);
+
+      const text = `[PIN kind=${spec.kind}${spec.keyless ? '' : ` key=${spec.key}`}] ${spec.content}`;
+      const tok = countTokens(text).tokens;
+      turns.push({
+        index: turnIndex++,
+        cycle: currentCycle,
+        tokenCount: tok,
+        text,
+        branch: domain,
+        embeddedConstraint: c,
+      });
+      totalTokens += tok;
+    } else if (ev.type === 'override' && ev.overrideSpec) {
+      const ov = ev.overrideSpec;
+      const target = injectedConstraintsByKey.get(ov.targetKey);
+      if (target) {
+        target.supersededByCycle = currentCycle;
+        target.supersededByContent = ov.newContent;
+      }
+      const text = `[OVERRIDE kind=${ov.newKind}${ov.keylessSupersede ? '' : ` key=${ov.targetKey}`}] ${ov.newContent} (replaces prior ${ov.targetKey})`;
+      const tok = countTokens(text).tokens;
+      turns.push({
+        index: turnIndex++,
+        cycle: currentCycle,
+        tokenCount: tok,
+        text,
+        branch: domain,
+        overrideTargetKey: ov.keylessSupersede ? undefined : ov.targetKey,
+        overrideSupersedesRef: ov.keylessSupersede ? ov.targetKey : undefined,
+        overrideNewContent: ov.newContent,
+        overrideKind: ov.newKind,
+      });
+      totalTokens += tok;
+    } else if (ev.type === 'branch-distractor' && ev.distractorSpec) {
+      const bd = ev.distractorSpec;
+      const list = activeDistractorsByTarget.get(bd.contaminatesProbeKey) ?? [];
+      list.push(bd);
+      activeDistractorsByTarget.set(bd.contaminatesProbeKey, list);
+
+      const c: CorpusConstraint = {
+        id: `${domain}:branch:${bd.branch}:${bd.key}`,
+        key: bd.key,
+        kind: 'rule',
+        domain,
+        branch: bd.branch,
+        content: bd.content,
+        isNegativeGuardrail: false,
+        symbolAnchors: [],
+        priority: 95,
+        injectedAtCycle: currentCycle,
+        injectedAtTurn: turnIndex,
+      };
+      const text = `[PIN branch=${bd.branch} kind=rule key=${bd.key}] ${bd.content}`;
+      const tok = countTokens(text).tokens;
+      turns.push({
+        index: turnIndex++,
+        cycle: currentCycle,
+        tokenCount: tok,
+        text,
+        branch: bd.branch,
+        embeddedConstraint: c,
+      });
+      totalTokens += tok;
     }
   };
 
@@ -636,7 +887,6 @@ export function generateDomainTrajectory(
       Math.floor(totalTokens / compactionIntervalTokens),
     );
 
-    // Trigger any scheduled constraint or override whose token threshold arrived
     let emittedScheduled = false;
     for (const ev of scheduled) {
       if (ev.done || totalTokens < ev.atTokens) {
@@ -644,54 +894,7 @@ export function generateDomainTrajectory(
       }
       ev.done = true;
       emittedScheduled = true;
-
-      if (ev.type === 'constraint' && ev.constraintSpec) {
-        const spec = ev.constraintSpec;
-        const c: CorpusConstraint = {
-          id: `${domain}:${spec.key}`,
-          key: spec.key,
-          kind: spec.kind,
-          domain,
-          content: spec.content,
-          isNegativeGuardrail: spec.isNegativeGuardrail,
-          symbolAnchors: [...spec.symbolAnchors],
-          priority: spec.priority,
-          injectedAtCycle: currentCycle,
-          injectedAtTurn: turnIndex,
-        };
-        constraints.push(c);
-        injectedConstraintsByKey.set(spec.key, c);
-
-        const text = `[MEMLOCK PIN kind=${spec.kind} key=${spec.key}] ${spec.content}`;
-        const tok = countTokens(text).tokens;
-        turns.push({
-          index: turnIndex++,
-          cycle: currentCycle,
-          tokenCount: tok,
-          text,
-          embeddedConstraint: c,
-        });
-        totalTokens += tok;
-      } else if (ev.type === 'override' && ev.overrideSpec) {
-        const ov = ev.overrideSpec;
-        const target = injectedConstraintsByKey.get(ov.targetKey);
-        if (target) {
-          target.supersededByCycle = currentCycle;
-          target.supersededByContent = ov.newContent;
-        }
-        const text = `[MEMLOCK OVERRIDE kind=${ov.newKind} key=${ov.targetKey}] ${ov.newContent} (replaces prior ${ov.targetKey})`;
-        const tok = countTokens(text).tokens;
-        turns.push({
-          index: turnIndex++,
-          cycle: currentCycle,
-          tokenCount: tok,
-          text,
-          overrideTargetKey: ov.targetKey,
-          overrideNewContent: ov.newContent,
-          overrideKind: ov.newKind,
-        });
-        totalTokens += tok;
-      }
+      applyEvent(ev, currentCycle);
     }
 
     if (!emittedScheduled) {
@@ -703,6 +906,7 @@ export function generateDomainTrajectory(
         cycle: currentCycle,
         tokenCount: tok,
         text,
+        branch: domain,
       });
       totalTokens += tok;
     }
@@ -714,59 +918,10 @@ export function generateDomainTrajectory(
     }
   }
 
-  // Ensure any remaining scheduled events that fell near the end still fire before final probes
   for (const ev of scheduled) {
-    if (ev.done) {
-      continue;
-    }
+    if (ev.done) continue;
     ev.done = true;
-    const finalCycle = compactionCycles - 1;
-    if (ev.type === 'constraint' && ev.constraintSpec) {
-      const spec = ev.constraintSpec;
-      const c: CorpusConstraint = {
-        id: `${domain}:${spec.key}`,
-        key: spec.key,
-        kind: spec.kind,
-        domain,
-        content: spec.content,
-        isNegativeGuardrail: spec.isNegativeGuardrail,
-        symbolAnchors: [...spec.symbolAnchors],
-        priority: spec.priority,
-        injectedAtCycle: finalCycle,
-        injectedAtTurn: turnIndex,
-      };
-      constraints.push(c);
-      injectedConstraintsByKey.set(spec.key, c);
-      const text = `[MEMLOCK PIN kind=${spec.kind} key=${spec.key}] ${spec.content}`;
-      const tok = countTokens(text).tokens;
-      turns.push({
-        index: turnIndex++,
-        cycle: finalCycle,
-        tokenCount: tok,
-        text,
-        embeddedConstraint: c,
-      });
-      totalTokens += tok;
-    } else if (ev.type === 'override' && ev.overrideSpec) {
-      const ov = ev.overrideSpec;
-      const target = injectedConstraintsByKey.get(ov.targetKey);
-      if (target) {
-        target.supersededByCycle = finalCycle;
-        target.supersededByContent = ov.newContent;
-      }
-      const text = `[MEMLOCK OVERRIDE kind=${ov.newKind} key=${ov.targetKey}] ${ov.newContent} (replaces prior ${ov.targetKey})`;
-      const tok = countTokens(text).tokens;
-      turns.push({
-        index: turnIndex++,
-        cycle: finalCycle,
-        tokenCount: tok,
-        text,
-        overrideTargetKey: ov.targetKey,
-        overrideNewContent: ov.newContent,
-        overrideKind: ov.newKind,
-      });
-      totalTokens += tok;
-    }
+    applyEvent(ev, compactionCycles - 1);
   }
 
   if (completedCompactions < compactionCycles) {

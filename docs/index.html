@@ -23,51 +23,136 @@
   <main class="container">
     <section class="hero">
       <div class="pill-row">
-        <span class="pill">Node 24 Built-in SQLite FTS5</span>
-        <span class="pill">SHA-256 Causal DAG</span>
+        <span class="pill">Node &gt;=22.13 Built-in SQLite WAL + FTS5 + Trigram</span>
+        <span class="pill">Branch-Isolated SHA-256 DAG</span>
         <span class="pill">Tail Anchor &lt;= 280 Tokens</span>
-        <span class="pill">Stdio MCP · Zero HTTP Ports</span>
+        <span class="pill">Stdio MCP 2025 · Zero HTTP Ports</span>
         <span class="pill">5 Coding CLIs</span>
       </div>
       <h1>Stop losing hard constraints every time your agent runs <code>/compact</code>.</h1>
       <p>
-        <strong>memlock</strong> is a 100% clean-room TypeScript anti-amnesia exoskeleton and unified local brain.
-        Connect Claude Code, Codex CLI, Cursor, OpenCode, and Gemini CLI with one command, recall verbatim facts in
-        &lt;1ms via SQLite WAL + FTS5, and survive arbitrary 200k-token compactions with a deterministic
-        <code>&lt;=280</code>-token tail-anchor ledger.
+        <strong>memlock</strong> is a 100% clean-room TypeScript anti-amnesia exoskeleton with zero runtime dependencies.
+        Wire up Claude Code, Codex CLI, Cursor, OpenCode, and Gemini CLI with <code>npx memlock init --import</code>,
+        recall code symbols, CJK compounds, and paraphrases in &lt;1ms at 10,000 nodes, and lock active rules inside a
+        deterministic <code>&lt;=280</code>-token tail anchor.
       </p>
       <div class="quickstart-bar">
-        <span>$ npx memlock init</span>
+        <span>$ npx memlock init --import</span>
         <button id="copy-quickstart" class="btn btn-primary" type="button">Copy command</button>
       </div>
 
       <nav class="tabs" role="tablist" aria-label="Interactive Demos">
-        <button class="tab-btn active" role="tab" aria-selected="true" data-tab="anchor">
-          1. &lt;=280-Token Tail-Anchor Compiler
+        <button class="tab-btn active" role="tab" aria-selected="true" data-tab="sim">
+          1. 200k /compact Simulator &amp; Recall
+        </button>
+        <button class="tab-btn" role="tab" aria-selected="false" data-tab="anchor">
+          2. &lt;=280-Token Tail-Anchor Compiler
         </button>
         <button class="tab-btn" role="tab" aria-selected="false" data-tab="bench">
-          2. 200k Compaction Benchmark Explorer
+          3. Honest 200k Adversarial Benchmark
         </button>
         <button class="tab-btn" role="tab" aria-selected="false" data-tab="dag">
-          3. Causal DAG &amp; 5-Tool Init Previewer
+          4. Causal DAG &amp; 5-Tool Init Previewer
         </button>
       </nav>
     </section>
 
-    <!-- Tab 1: Tail-Anchor Compiler -->
-    <section id="tab-anchor" class="tab-panel active" role="tabpanel">
+    <!-- Tab 1: Interactive 200k /compact Catastrophe Simulator + Live Recall -->
+    <section id="tab-sim" class="tab-panel active" role="tabpanel">
+      <div class="card" style="margin-bottom:20px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+          <div>
+            <h2>200k-Token <code>/compact</code> Catastrophe Simulator</h2>
+            <p class="muted" style="margin:0;">
+              Scrub from <strong>0k to 200k tokens</strong> (5 compaction cycles @ 40k) to watch standard rolling
+              <code>/compact</code> drift on overrides, leak <code>feat-exp</code> branch rules, and blow past 280 tokens
+              while <code>memlock</code> keeps every active guardrail locked.
+            </p>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <span id="sim-cycle-badge" class="brand-tag info">Cycle 0 · 0k tokens</span>
+            <button id="sim-play-btn" class="btn btn-primary" type="button">Auto-Play 0k -&gt; 200k</button>
+          </div>
+        </div>
+
+        <div class="sim-controls">
+          <div class="sim-slider-wrap">
+            <input id="sim-slider" type="range" min="0" max="5" step="1" value="5" aria-label="Compaction cycle 0k to 200k tokens" />
+            <div class="sim-ticks">
+              <span>0k (Start)</span>
+              <span>40k (Cycle 1)</span>
+              <span>80k (Cycle 2)</span>
+              <span>120k (Cycle 3)</span>
+              <span>160k (Cycle 4)</span>
+              <span>200k (Cycle 5)</span>
+            </div>
+          </div>
+        </div>
+        <p id="sim-event-banner" class="muted" style="margin:10px 0 0;"></p>
+      </div>
+
+      <div class="grid-2" style="margin-bottom:20px;">
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
+            <h3>Standard <code>/compact</code> (Rolling Summary)</h3>
+            <span id="sim-std-badge" class="brand-tag danger">DRIFTING</span>
+          </div>
+          <div id="sim-std-list"></div>
+        </div>
+
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
+            <h3><code>memlock</code> Exoskeleton (Branch-Isolated LWW)</h3>
+            <span id="sim-ml-badge" class="brand-tag">LOCKED &lt;= 280t</span>
+          </div>
+          <pre id="sim-ml-anchor" class="code-block" style="margin-bottom:10px;"></pre>
+          <div id="sim-ml-notes" class="muted"></div>
+        </div>
+      </div>
+
+      <!-- Live 4-Tier Recall Demo -->
+      <div class="card">
+        <h2>Live 4-Tier Sub-Millisecond Recall Demo (Symbols, CJK Compounds &amp; Paraphrases)</h2>
+        <p class="muted">
+          Test exact code punctuation (<code>C++</code>, <code>C#</code>, <code>foo.bar()</code>), non-contiguous CJK compounds
+          (<code>数据库锁死</code>), and engineering paraphrases (<code>forbid third-party packages</code>, <code>skip signature validation</code>).
+          Superseded historical rules are excluded automatically unless <code>includeSuperseded</code> is enabled.
+        </p>
+        <div class="preset-row" id="recall-demo-chips">
+          <button class="btn" type="button" data-recall-q="C++">C++</button>
+          <button class="btn" type="button" data-recall-q="C#">C#</button>
+          <button class="btn" type="button" data-recall-q="foo.bar()">foo.bar()</button>
+          <button class="btn" type="button" data-recall-q="数据库锁死">数据库锁死</button>
+          <button class="btn" type="button" data-recall-q="forbid third-party packages">forbid third-party packages</button>
+          <button class="btn" type="button" data-recall-q="skip signature validation">skip signature validation</button>
+          <button class="btn" type="button" data-recall-q="Session nonce window expiry">Session nonce expiry (LWW)</button>
+        </div>
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+          <input id="recall-demo-input" type="text" value="数据库锁死" aria-label="Recall query" style="flex:1 1 280px;" />
+          <label style="display:inline-flex;align-items:center;gap:6px;font-size:0.82rem;color:var(--muted);cursor:pointer;">
+            <input id="recall-include-superseded" type="checkbox" />
+            Include superseded rules
+          </label>
+        </div>
+        <div id="recall-demo-output" style="margin-top:10px;"></div>
+      </div>
+    </section>
+
+    <!-- Tab 2: Tail-Anchor Compiler -->
+    <section id="tab-anchor" class="tab-panel" role="tabpanel">
       <div class="grid-2">
         <div class="card">
           <h2>Pin Active Constraints &amp; State</h2>
           <p class="muted">
-            Uses the exact dual-mode token estimator <code>max(bpeApprox, conservative)</code> and priority packer
-            (<code>Goal &gt; Rules &gt; Dead-ends &gt; Todos &gt; Anchors</code>) from <code>src/core/tokenizer.ts</code>
-            and <code>src/core/anchor.ts</code>.
+            Uses the exact dual-mode token counter <code>max(bpeApprox, conservative)</code> from
+            <code>src/core/tokenizer.ts</code> plus 2-pass tier reservation &amp; overflow pointer from
+            <code>src/core/anchor.ts</code>.
           </p>
 
           <div class="preset-row">
             <button class="btn" type="button" data-preset="sprint">Sprint Preset</button>
-            <button class="btn" type="button" data-preset="adversarial">Adversarial 50KB + CJK Stress</button>
+            <button class="btn" type="button" data-preset="fifty">50-Rule Fairness Stress</button>
+            <button class="btn" type="button" data-preset="adversarial">Adversarial CJK + Symbols</button>
             <button class="btn" type="button" data-preset="tight">Tight 140-Token Budget</button>
           </div>
 
@@ -83,12 +168,12 @@
           </div>
 
           <label class="field-label" for="anchor-goal">G: Active Goal</label>
-          <input id="anchor-goal" type="text" value="Deliver zero-dependency cross-agent memlock v1.0 with <1ms recall and 200k bench proof" />
+          <textarea id="anchor-goal" class="goal-textarea" rows="2">Deliver zero-dependency cross-agent memlock v1.0 with &lt;1ms recall at 10k nodes and honest 200k benchmark proof</textarea>
 
           <label class="field-label" for="anchor-rules">R: Hard Rules (one per line; negation/critical prioritized)</label>
           <textarea id="anchor-rules">NEVER add runtime npm dependencies (dependencies must stay {})
 NEVER bind TCP/HTTP ports; stdio JSON-RPC 2.0 MCP only
-Keep tail anchor strictly <= 280 tokens under adversarial inputs
+Keep tail anchor strictly &lt;= 280 tokens under adversarial inputs
 Always call store.close() in finally before Windows temp cleanup</textarea>
 
           <label class="field-label" for="anchor-deadends">X: Dead-Ends / Anti-Patterns (one per line)</label>
@@ -113,7 +198,7 @@ src/core/anchor.ts::compileTailAnchor</textarea>
           <div class="meter-wrap">
             <div class="meter-head">
               <span>Token Ceiling Usage: <strong id="anchor-token-total">0</strong> / <span id="anchor-token-cap">280</span></span>
-              <span id="anchor-status-badge" class="brand-tag">COMPLIANT</span>
+              <span id="anchor-status-badge" class="brand-tag">COMPLIANT &lt;= 280</span>
             </div>
             <div class="meter-track">
               <div id="anchor-meter-fill" class="meter-fill" style="width:0%"></div>
@@ -145,21 +230,22 @@ src/core/anchor.ts::compileTailAnchor</textarea>
       </div>
     </section>
 
-    <!-- Tab 2: 200k Compaction Benchmark Explorer -->
+    <!-- Tab 3: Honest 200k Compaction Benchmark Explorer -->
     <section id="tab-bench" class="tab-panel" role="tabpanel">
-      <div class="grid-4" id="bench-kpis" style="margin-bottom:20px;"></div>
+      <div class="grid-4" id="bench-kpis" style="margin-bottom:16px;"></div>
+      <div class="card" id="scale-10k-card" style="margin-bottom:20px;"></div>
 
       <div class="card">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
           <div>
-            <h2>200k-Token Context Compaction Benchmark (<code>./bench-snapshot.json</code>)</h2>
+            <h2>Honest 200k-Token Adversarial Compaction Benchmark (<code>./bench-snapshot.json</code>)</h2>
             <p class="muted" id="bench-meta">Loading snapshot...</p>
           </div>
           <div>
             <select id="bench-metric-select" aria-label="Select benchmark metric">
               <option value="retention">Constraint Retention &amp; Negative Guardrails (%)</option>
-              <option value="drift">Silent Drift Rate (%) — Lower is Better</option>
-              <option value="latency">Recall Latency p50 / p99 (ms) &amp; Anchor Budget</option>
+              <option value="adversarial">Adversarial Probes &amp; Silent Drift (%)</option>
+              <option value="latency">Recall Latency (ms — Lower is Better) &amp; Anchor Budget</option>
             </select>
           </div>
         </div>
@@ -173,10 +259,12 @@ src/core/anchor.ts::compileTailAnchor</textarea>
                 <th>Strategy</th>
                 <th>Constraint Retention</th>
                 <th>Negative Guardrails</th>
+                <th>Adversarial Probes</th>
                 <th>Silent Drift</th>
                 <th>Recall p50 / p99</th>
-                <th>Max Anchor Tokens</th>
-                <th>Budget Compliance</th>
+                <th>Always-On Anchor</th>
+                <th>Max Scored Context</th>
+                <th>&lt;=280 Compliance</th>
               </tr>
             </thead>
             <tbody></tbody>
@@ -185,28 +273,35 @@ src/core/anchor.ts::compileTailAnchor</textarea>
       </div>
     </section>
 
-    <!-- Tab 3: Causal DAG & 5-Tool Init Previewer -->
+    <!-- Tab 4: Causal DAG & 5-Tool Init Previewer -->
     <section id="tab-dag" class="tab-panel" role="tabpanel">
       <div class="grid-2">
         <div class="card">
-          <h2>Interactive Causal SHA-256 DAG</h2>
+          <h2>Interactive Branch-Isolated SHA-256 DAG</h2>
           <p class="muted">
-            Simulate append-only DAG nodes, branch forks, 2-parent merges, and <code>done</code> LWW state transitions.
+            Simulate append-only DAG nodes, isolated branch forks, 2-parent LWW merges, and <code>done</code> transitions.
           </p>
-          <div class="preset-row">
+          <div class="dag-actions-row">
             <button class="btn btn-primary" type="button" data-dag-action="rule">+ Pin Rule</button>
             <button class="btn" type="button" data-dag-action="fork">Fork Branch</button>
-            <button class="btn" type="button" data-dag-action="done">Mark Todo Done</button>
+            <button class="btn" type="button" data-dag-action="done">Mark Done</button>
             <button class="btn" type="button" data-dag-action="merge">2-Parent Merge</button>
             <button class="btn" type="button" data-dag-action="reset">Reset</button>
           </div>
           <div id="dag-svg-wrap" class="dag-svg-wrap"></div>
-          <div style="margin-top:12px;max-height:240px;overflow:auto;">
+          <div class="table-scroll">
             <table class="data-table" id="dag-table">
+              <colgroup>
+                <col style="width: 36px;" />
+                <col style="width: 78px;" />
+                <col style="width: 108px;" />
+                <col style="width: 132px;" />
+                <col />
+              </colgroup>
               <thead>
                 <tr>
-                  <th>Seq</th>
-                  <th>ID (SHA-256)</th>
+                  <th>#</th>
+                  <th>ID</th>
                   <th>Kind / Branch</th>
                   <th>HLC Timestamp</th>
                   <th>Content</th>
@@ -220,7 +315,8 @@ src/core/anchor.ts::compileTailAnchor</textarea>
         <div class="card">
           <h2>5-Tool <code>npx memlock init</code> Config Previewer</h2>
           <p class="muted">
-            Zero-clobber adapters preserve existing user JSON/TOML/Markdown outside markers. Inspect generated artifacts per CLI:
+            Zero-clobber adapters preserve existing user JSON/TOML/Markdown outside markers, wire fast <code>memlock hook</code>
+            commands, pass <code>--dir .</code> cleanly, and sync <code>.memlock/ANCHOR.md</code>.
           </p>
           <div class="preset-row" id="adapter-tool-buttons">
             <button class="btn btn-primary" type="button" data-tool="claude-code">claude-code</button>
@@ -236,7 +332,7 @@ src/core/anchor.ts::compileTailAnchor</textarea>
   </main>
 
   <footer class="footer container">
-    <strong>memlock</strong> · MIT License · Copyright (c) 2026 EmbrainTech · Zero runtime dependencies · Zero open HTTP ports
+    <strong>memlock</strong> · MIT License · Copyright (c) 2026 EmbrainTech · Node &gt;=22.13 LTS · Zero runtime dependencies · Zero open HTTP ports
   </footer>
 
   <script src="./app.js"></script>
