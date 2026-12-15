@@ -3,6 +3,29 @@
   "version": "1.0.0",
   "description": "Cross-agent lossless anti-amnesia exoskeleton and unified local brain with sub-ms SQLite FTS5 recall, SHA-256 DAG timeline, <=280-token compaction anchors, and reproducible 200k benchmarks.",
   "license": "MIT",
+  "author": "EmbrainTech <322642589+EmbrainTech@users.noreply.github.com>",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/EmbrainTech/memlock.git"
+  },
+  "homepage": "https://embraintech.github.io/memlock/",
+  "bugs": {
+    "url": "https://github.com/EmbrainTech/memlock/issues"
+  },
+  "keywords": [
+    "mcp",
+    "ai-agent",
+    "coding-agent",
+    "memory",
+    "sqlite",
+    "fts5",
+    "context-compaction",
+    "claude-code",
+    "codex",
+    "cursor",
+    "opencode",
+    "gemini-cli"
+  ],
   "packageManager": "pnpm@12.16.1",
   "type": "module",
   "bin": {
@@ -18,6 +41,7 @@
   },
   "files": [
     "dist",
+    "assets",
     "README.md",
     "README.zh-CN.md",
     "LICENSE"
@@ -30,7 +54,8 @@
     "typecheck": "tsc -p tsconfig.test.json --noEmit",
     "test": "tsc -p tsconfig.test.json && node --test dist-test/test/*.test.js",
     "bench": "pnpm build && node dist/src/cli/index.js bench --seed 42 --markdown",
-    "lint:privacy": "tsc -p tsconfig.test.json && node --test dist-test/test/privacy.test.js"
+    "lint:privacy": "tsc -p tsconfig.test.json && node --test dist-test/test/privacy.test.js",
+    "prepublishOnly": "pnpm typecheck && pnpm build && pnpm test && pnpm lint:privacy"
   },
   "dependencies": {},
   "devDependencies": {

@@ -181,4 +181,4 @@ npx memlock bench --seed 42 --json
 
 ## 开源协议
 
-MIT License — Copyright (c) 2026 [EmbrainTech](mailto:322642589+EmbrainTech@users.noreply.github.com)。详见 [LICENSE](./LICENSE)。
+MIT License — Copyright (c) 2026 [EmbrainTech](https://github.com/EmbrainTech)。详见 [LICENSE](./LICENSE)。

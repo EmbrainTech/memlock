@@ -9,7 +9,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-emerald.svg)](./LICENSE)
 [![Node.js >= 24](https://img.shields.io/badge/Node.js-%3E%3D24.0.0-339933.svg)](https://nodejs.org/)
 [![Runtime Deps: 0](https://img.shields.io/badge/Runtime%20Dependencies-0-blue.svg)](./package.json)
-[![MCP: Stdio Only](https://img.shields.io/badge/MCP-Stdio%20JSON--RPC%202.0-indigo.svg)](#security-and-zero-dependency-model)
+[![MCP: Stdio Only](https://img.shields.io/badge/MCP-Stdio%20JSON--RPC%202.0-indigo.svg)](#security--zero-dependency-model)
 [![Interactive Playground](https://img.shields.io/badge/Pages-Interactive%20Explorer-0ea5e9.svg)](https://embraintech.github.io/memlock/)
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · [Interactive GitHub Pages](https://embraintech.github.io/memlock/) · [Launch Kit](./docs/launch/LAUNCH_KIT.md)
@@ -181,4 +181,4 @@ Try the **Tail-Anchor Compiler Playground**, **200k Benchmark Explorer**, and **
 
 ## License
 
-MIT License — Copyright (c) 2026 [EmbrainTech](mailto:322642589+EmbrainTech@users.noreply.github.com). See [LICENSE](./LICENSE).
+MIT License — Copyright (c) 2026 [EmbrainTech](https://github.com/EmbrainTech). See [LICENSE](./LICENSE).
