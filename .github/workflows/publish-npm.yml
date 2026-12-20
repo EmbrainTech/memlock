@@ -1,0 +1,44 @@
+name: Publish to npm (OIDC Trusted Publishing)
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    name: Verify & Publish memlock to npm
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Ensure npm >= 11.5.1 for OIDC Trusted Publishing
+        run: |
+          npm --version
+          node -e "const [a,b,c]=require('child_process').execSync('npm --version',{encoding:'utf8'}).trim().split('.').map(Number); if(a<11||(a===11&&(b<5||(b===5&&c<1)))) process.exit(1)" || npm install -g npm@latest
+          npm --version
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck, build, test, and privacy check
+        run: pnpm run prepublishOnly
+
+      - name: Publish package with npm provenance (OIDC)
+        run: npm publish --provenance --access public --ignore-scripts

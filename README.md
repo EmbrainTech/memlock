@@ -2,9 +2,9 @@
 
 # memlock
 
-**Cross-Agent Lossless Anti-Amnesia Exoskeleton & Unified Local Brain**
+**Stop your coding agent from forgetting hard rules after `/compact`.**
 
-*Stop losing negative constraints, superseded decisions, CJK compounds, and exact code symbols every time your coding agent runs `/compact`.*
+*Zero runtime deps (`dependencies: {}`) · Zero model calls at runtime · Node built-in SQLite FTS5/Trigram · One command for Claude Code, Codex CLI, Cursor, OpenCode & Gemini CLI.*
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-emerald.svg)](./LICENSE)
 [![Node.js >= 22.13](https://img.shields.io/badge/Node.js-%3E%3D22.13.0-339933.svg)](https://nodejs.org/)
@@ -18,19 +18,30 @@
 
 ---
 
+## Before vs. After `memlock`
+
+Long sessions don't just lose context after `/compact`—they silently drift.
+
+| Scenario | Without `memlock` | With `memlock` |
+|---|---|---|
+| **After `/compact` (100k–200k tokens)** | Prose summaries silently drop negative rules (*"NEVER add runtime deps"*) or bloat past tail budgets. | Re-injects a deterministic `<=280`-token anchor (`Goal`, `Rules`, `Dead-ends`, `Todos`) — **100% guardrail survival (75/75)** in `bench --seed 42`. |
+| **Rule updated (`A -> B`)** | Stale rule `A` survives in summaries or BM25 chunks and fights new rule `B` (silent drift). | SHA-256 DAG retires `A` via `--supersedes` / keyed LWW and hides superseded rules by default — **0% drift across 48 adversarial probes**. |
+| **Searching `C++`, `foo.bar()`, `@types/node`, `数据库锁死`** | Summaries drop exact tokens; default FTS5 `porter` misses symbols and non-contiguous CJK terms. | 4-tier SQLite FTS5 + native `trigram` + `cjk_bigrams` + synonym lookup recalls verbatim in **0.4–1.3 ms** at 10,000 nodes (zero model calls at runtime). |
+| **Switching CLIs or git branches** | Claude Code, Codex, Cursor, OpenCode, and Gemini CLI keep separate memory; `feat-exp` leaks into `main`. | One local SQLite WAL brain shared across all 5 CLIs (`init --import`), strict `(branch, state_key)` isolation, default-on secret scrubbing, stdio-only MCP 2025. |
+
 ![memlock Architecture](./assets/hero-architecture.svg)
 
-## Why `memlock`?
+---
 
-When coding agents cross 100k–200k tokens and run `/compact` or rolling summarization, prose summaries silently drop **negative guardrails** (*"NEVER bind unauthenticated localhost HTTP ports"*), leak **stale overridden rules** alongside new policies, contaminate `main` with experimental branch notes, and miss exact code symbols (`C++`, `C#`, `foo.bar()`, `@types/node`) or non-contiguous CJK compounds (`数据库锁死`).
+## What It Gives You
 
-`memlock` solves this deterministically in 100% clean-room TypeScript with **zero runtime dependencies** (`dependencies: {}`), running directly on **Node `>=22.13.0` LTS built-in `node:sqlite` (WAL + FTS5 + Trigram)**:
+100% clean-room TypeScript with **`dependencies: {}`** and **zero model calls at runtime**, running directly on **Node `>=22.13.0` LTS built-in `node:sqlite`** (WAL + FTS5 + Trigram):
 
-- **Zero-Friction Auto-Capture (`npx memlock init --import`)**: Configures **Claude Code**, **Codex CLI**, **Cursor**, **OpenCode**, and **Gemini CLI** without clobbering existing configs, wires fast `memlock hook` commands, auto-syncs `.memlock/ANCHOR.md`, and deterministically imports rules/dead-ends/anchors from `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.cursor/rules/*.mdc`, `CONTRIBUTING.md`, recent `git log`, and JSONL transcripts.
-- **4-Tier Sub-Millisecond Recall at 10,000 Nodes**: Combines SQLite FTS5 BM25 (`porter unicode61` + split `norm_tokens`), native SQLite FTS5 **`trigram`** (`C++`, `foo.bar()`, `@types/node`, `--dry-run`), indexed **`cjk_bigrams`** (`数据库锁死` -> `0.37ms`), and a deterministic zero-dep engineering synonym fallback (`forbid third-party packages` -> `0.76ms`), while **excluding superseded rules by default**.
-- **Branch-Isolated SHA-256 Causal DAG (`O(N)` Verify)**: `active_state` is strictly keyed by `(branch, state_key)` so experiments on `feat-exp` never leak into `main`, `merge` replays active state via `(hlcTs, id)` LWW, `--supersedes` cleanly retires contradicted rules, and 10,000-node `verifyIntegrity()` runs in **34.8ms** (down from 5,170ms).
-- **Fair `<=280`-Token Tail Anchor**: Uses `max(bpeApprox, conservative)` with 2-pass tier reservation so 50 active rules never starve Goal, Dead-ends, or Todos, emitting a compact overflow pointer (`[+35R +4X omitted -> memlock_recall]`) strictly inside `<=280` tokens.
-- **Default-On Security & MCP 2025**: Secret and home-path scrubbing is **ON by default** on both CLI `pin` and MCP `memlock_pin` (redacting API/Stripe/Slack/GitHub/Google/npm keys, JWTs, DB URIs, PEM blocks, and Windows/POSIX home paths). Sync manifests enforce SHA-256 tamper rejection. Stdio-only MCP 2025 supports Tools, Resources (`memlock://anchor/main`, `memlock://status`, `memlock://timeline/main`), Prompts (`restore-after-compact`, `pin-session-rules`), and a 10 MiB hard frame guard.
+- **One-Command 5-CLI Setup (`memlock init --import`)**: Configures **Claude Code**, **Codex CLI**, **Cursor**, **OpenCode**, and **Gemini CLI** without clobbering existing files, wires `memlock hook` + `.memlock/ANCHOR.md`, and imports rules/pitfalls from `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.cursor/rules/*.mdc`, `CONTRIBUTING.md`, recent `git log`, and JSONL transcripts.
+- **4-Tier Local Recall at 10,000 Nodes**: Combines FTS5 BM25 (`1.277 ms` p50), native FTS5 `trigram` for exact code symbols (`0.399 ms`), indexed `cjk_bigrams` for CJK compounds (`0.503 ms`), and deterministic engineering synonym fallback (`1.026 ms`)—excluding superseded rules by default.
+- **Branch-Isolated SHA-256 Causal DAG**: Keys `active_state` by `(branch, state_key)` so experiments on `feat-exp` never pollute `main`; `merge` replays via `(hlcTs, id)` LWW; 10,000-node `verifyIntegrity()` runs in **49.63 ms** (`O(N)`).
+- **Fair `<=280`-Token Tail Anchor**: Uses conservative dual-mode token counting `max(bpeApprox, conservative)` with 2-pass tier reservation so 50 active rules never starve Goal, Dead-ends, or Todos (`277/280` tokens under 50-rule stress, emitting `[+35R +4X omitted -> memlock_recall]`).
+- **Default-On Security & Stdio MCP 2025**: Secret and home-path scrubbing is ON by default on CLI `pin` and MCP `memlock_pin`; sync manifests verify SHA-256 hashes; pure stdio MCP 2025 opens zero HTTP ports and enforces a 10 MiB frame limit.
 
 ---
 
@@ -38,33 +49,68 @@ When coding agents cross 100k–200k tokens and run `/compact` or rolling summar
 
 Requires **Node.js `>=22.13.0`** (Node 22 LTS or Node 24+, using built-in `node:sqlite`).
 
+### Run Right Now (Direct from GitHub / Source)
+
+> **Registry status:** `memlock` is not yet published on the npm registry (pending `v1.0.1` npm release). Use either option below today—both work end-to-end with zero 404s.
+
+**Option A — Install globally from GitHub (recommended before npm launch):**
+Installs `memlock` onto `PATH` (via `"prepare": "tsc -p tsconfig.json"`), so `memlock init` writes clean `"command": "memlock"` entries into MCP configs and hooks that work immediately.
+
 ```bash
-# 1. Initialize all 5 coding CLIs and auto-import existing project rules & git pitfalls
+npm install -g github:EmbrainTech/memlock
+memlock init --import
+```
+
+**Option B — Run one-off commands directly from GitHub (no global install):**
+
+```bash
+npx --yes github:EmbrainTech/memlock status
+npx --yes github:EmbrainTech/memlock bench --seed 42 --markdown
+```
+
+**Option C — Clone and build locally:**
+
+```bash
+git clone https://github.com/EmbrainTech/memlock.git
+cd memlock
+npm install && npm run build
+npm link # exposes `memlock` on PATH (or run `node dist/src/cli/index.js`)
+```
+
+### After npm Publish (`v1.0.1`)
+
+Once published to the npm registry, you can run directly without installing first:
+
+```bash
 npx memlock init --import
+```
 
-# Preview config changes without touching disk
-npx memlock init --tools claude-code,codex-cli,cursor --dry-run
+### Core 30-Second Workflow
 
-# 2. Pin hard constraints (scrubbed by default; detects conflicts automatically)
-npx memlock pin --kind goal --content "Ship WAL engine without breaking public API"
-npx memlock pin --kind rule --key no-deps --content "NEVER add third-party runtime dependencies"
-npx memlock pin --kind deadend --content "Raw FTS5 MATCH fails on C++, C#, and foo.bar()"
+```bash
+# 1. Preview 5-CLI adapter changes without touching disk
+memlock init --tools claude-code,codex-cli,cursor --dry-run
+
+# 2. Pin hard constraints (scrubbed by default; detects rule conflicts automatically)
+memlock pin --kind goal --content "Ship WAL engine without breaking public API"
+memlock pin --kind rule --key no-deps --content "NEVER add third-party runtime dependencies"
+memlock pin --kind deadend --content "Raw FTS5 MATCH fails on C++, C#, and foo.bar()"
 
 # 3. Inspect live health dashboard, token meter, and <=280-token anchor
-npx memlock status
-npx memlock anchor
+memlock status
+memlock anchor
 
-# 4. Recall symbols, CJK compounds, or paraphrases in <1ms
-npx memlock recall "C++"
-npx memlock recall "数据库锁死"
-npx memlock recall "forbid third-party packages"
+# 4. Recall symbols, CJK compounds, or paraphrases locally with zero model calls
+memlock recall "C++"
+memlock recall "数据库锁死"
+memlock recall "forbid third-party packages"
 ```
 
 ---
 
-## 5-Tool Adapter Matrix (`npx memlock init`)
+## 5-Tool Adapter Matrix (`memlock init`)
 
-Running `npx memlock init` is **idempotent** and **zero-clobber**, preferring an installed `memlock` binary on `PATH` and falling back cleanly to `npx -y memlock`:
+Running `memlock init` is **idempotent** and **zero-clobber**, preferring an installed `memlock` binary on `PATH` and falling back to `npx -y memlock` when run without a global/local install:
 
 | Coding CLI | Generated / Updated Artifacts (in `--dir`) | Integration Mechanism |
 |---|---|---|
@@ -76,7 +122,7 @@ Running `npx memlock init` is **idempotent** and **zero-clobber**, preferring an
 
 ---
 
-## Stdio MCP 2025 Surface (`npx memlock mcp --dir .`)
+## Stdio MCP 2025 Surface (`memlock mcp --dir .`)
 
 Negotiates protocol versions `2025-06-18`, `2025-03-26`, and `2024-11-05` over strict **stdio JSON-RPC 2.0** (both `Content-Length` and NDJSON framing, 10 MiB max frame guard, strict `-32602` validation, zero open HTTP ports):
 
@@ -94,7 +140,7 @@ Negotiates protocol versions `2025-06-18`, `2025-03-26`, and `2024-11-05` over s
 ## CLI Reference
 
 ```text
-memlock init       [--dir <path>] [--tools <csv|all>] [--import] [--dry-run] [--force] [--json]
+memlock init       [--dir <path>] [--tools <csv|all>] [--import] [--dry-run] [--force] [--bin <cmd>] [--json]
 memlock pin        --kind <goal|rule|todo|done|deadend|decision|anchor|event> --content <text> [--key <k>] [--branch <b>] [--supersedes <id|key>] [--no-scrub] [--json]
 memlock recall     <query> [--limit <n>] [--branch <b>] [--kind <k>] [--include-archived] [--include-superseded] [--json]
 memlock anchor     [--max-tokens <n>] [--branch <b>] [--quiet] [--json]
@@ -125,9 +171,9 @@ Reproduce locally anytime:
 
 ```bash
 pnpm bench
-# or:
-npx memlock bench --seed 42 --markdown
-npx memlock bench --seed 42 --json
+# or with global install / GitHub runner:
+memlock bench --seed 42 --markdown
+npx --yes github:EmbrainTech/memlock bench --seed 42 --json
 ```
 
 Exact measured output (`docs/bench-snapshot.json`, v2.0.0, `--seed 42`):
@@ -144,7 +190,7 @@ Exact measured output (`docs/bench-snapshot.json`, v2.0.0, `--seed 42`):
 
 | Operation (10,000 WAL DAG Nodes) | Measured Result* | Notes |
 |---|---:|---|
-| `dag.verifyIntegrity()` | **49.63 ms** | O(N) `Int32Array` Kahn + FTS5/Trigram bitmaps (down from 5,170ms) |
+| `dag.verifyIntegrity()` | **49.63 ms** | `O(N)` `Int32Array` Kahn + FTS5/Trigram bitmaps (down from 5,170 ms) |
 | FTS5 Recall (50 queries) | **1.277 ms** p50 / **2.932 ms** p99 | Per-branch supersession + fork-aware join |
 | Symbol Recall (`C++`, `foo.bar()`, `C#`) | **0.399 ms** | Native SQLite FTS5 `trigram` + indexed code path |
 | CJK Compound Recall (`数据库锁死`) | **0.503 ms** | Indexed `cjk_bigrams` column (zero full-table scan) |
@@ -158,7 +204,8 @@ Exact measured output (`docs/bench-snapshot.json`, v2.0.0, `--seed 42`):
 ## Security & Zero-Dependency Model
 
 - **Zero Runtime Dependencies**: `package.json` enforces `"dependencies": {}`. Only `typescript` and `@types/node` exist in `devDependencies`.
-- **Zero Open HTTP Ports**: Strictly `stdio` MCP and local CLI — never binds a TCP/HTTP/WebSocket listener.
+- **Zero Model Calls at Runtime**: Every anchor compilation, conflict check, supersession filter, and 4-tier recall runs locally and deterministically in Node + SQLite.
+- **Zero Open HTTP Ports**: Strictly `stdio` MCP and local CLI—never binds a TCP/HTTP/WebSocket listener.
 - **Default-On Secret & Path Scrubbing**: Automatically redacts API keys (`sk-`, `sk_live_`, `rk_live_`, `AIza`, `xox*`, `npm_`, `gh*_`, `github_pat_`, `AKIA`), JWTs, DB URIs with credentials, Bearer tokens, PEM private keys, and Windows/POSIX home paths before writing (`--no-scrub` / `scrub: false` opt-out). `memlock doctor` scans `content`, `key`, and `metadata`.
 - **Cryptographic Sync Verification**: `applySyncManifest()` recomputes and enforces `computeNodeId(...) === node.id`, rejecting tampered nodes with `MEMLOCK_SYNC_HASH_MISMATCH`.
 

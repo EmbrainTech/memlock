@@ -27,7 +27,7 @@ import {
   type ParsedCliArgs,
 } from './args.js';
 
-export const CLI_VERSION = '1.0.0';
+export const CLI_VERSION = '1.0.1';
 
 const VALID_KINDS = new Set<NodeKind>([
   'goal',
