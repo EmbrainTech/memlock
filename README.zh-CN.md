@@ -18,6 +18,12 @@
 
 ---
 
+<div align="center">
+  <img src="./assets/demo-terminal.svg" alt="memlock 终端动效演示：/compact 后 280 Token 锚点恢复与毫秒级召回" width="100%" />
+</div>
+
+---
+
 ## 装与不装 `memlock` 的真实差别
 
 长对话跑完 `/compact` 后，AI 最危险的地方在于**静默漂移**——嘴上说记得，实际上早已丢了红线、翻出旧规、漏搜符号。

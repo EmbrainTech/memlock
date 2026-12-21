@@ -18,6 +18,12 @@
 
 ---
 
+<div align="center">
+  <img src="./assets/demo-terminal.svg" alt="memlock animated terminal demo: <=280-token anti-amnesia anchor and sub-ms recall" width="100%" />
+</div>
+
+---
+
 ## Before vs. After `memlock`
 
 Long sessions don't just lose context after `/compact`—they silently drift.
